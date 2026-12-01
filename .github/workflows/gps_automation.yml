@@ -1,40 +1,89 @@
 name: ThaiTracking DMS Automation Bot (Night Shift)
 
 on:
-  workflow_dispatch: 
-  schedule:
-    - cron: '31 23 * * *' # เวลา 23:31 UTC (06:31 ไทย) ของวันถัดไป
+  workflow_dispatch:
+    inputs:
+      report_date:
+        description: 'Bangkok shift START date at 18:00 (YYYY-MM-DD)'
+        type: string
+        required: true
+      check_only:
+        description: 'Validate the night window only (no GPS, Sheets or email)'
+        type: boolean
+        required: true
+        default: true
 
 jobs:
   run-bot:
     runs-on: ubuntu-latest
-
+    permissions:
+      contents: read
     steps:
-    - name: Checkout repository
-      uses: actions/checkout@v3
+      - name: Validate night report window
+        id: window
+        shell: bash
+        env:
+          REPORT_DATE: ${{ inputs.report_date }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$REPORT_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] ||
+             ! canonical=$(TZ=UTC date -d "$REPORT_DATE" +%F 2>/dev/null) ||
+             [[ "$canonical" != "$REPORT_DATE" ]]; then
+            echo '::error::report_date must be a valid YYYY-MM-DD shift start date.'
+            exit 1
+          fi
+          end_day=$(TZ=UTC date -d "$REPORT_DATE +1 day" +%F)
+          end_epoch=$(TZ=Asia/Bangkok date -d "$end_day 06:00:00" +%s)
+          if (( $(date +%s) < end_epoch )); then
+            echo "::error::Night shift has not ended. Ends $end_day 06:00 Asia/Bangkok."
+            exit 1
+          fi
+          echo "[Date] Report window: $REPORT_DATE 18:00:00 to $end_day 06:00:00 (Asia/Bangkok; source: REPORT_DATE)"
+          {
+            echo "start=$REPORT_DATE 18:00:00"
+            echo "end=$end_day 06:00:00"
+          } >> "$GITHUB_OUTPUT"
 
-    - name: Setup Node.js
-      uses: actions/setup-node@v3
-      with:
-        node-version: '18'
+      - name: Require verified night script before live operation
+        if: ${{ !inputs.check_only }}
+        shell: bash
+        env:
+          LIVE_ENABLED: ${{ vars.DVRAI_NIGHT_LIVE_ENABLED }}
+        run: |
+          if [[ "$LIVE_ENABLED" != 'true' ]]; then
+            echo '::error::Live run blocked. Verify that night index.js consumes the pinned window, then set DVRAI_NIGHT_LIVE_ENABLED=true.'
+            exit 1
+          fi
 
-    - name: Install dependencies
-      run: npm install
-
-    - name: Run Puppeteer Script
-      env:
-        GPS_USER: ${{ secrets.GPS_USER }}
-        GPS_PASSWORD: ${{ secrets.GPS_PASSWORD }}
-        EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
-        EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
-        EMAIL_TO: ${{ secrets.EMAIL_TO }}
-        GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }} # <<< สิ่งที่เพิ่มเข้ามา
-      run: node index.js
-
-    - name: Upload Error Screenshot (Debug)
-      if: failure()
-      uses: actions/upload-artifact@v4
-      with:
-        name: error-debug-screenshot
-        path: error_debug.png
-        retention-days: 1
+      - name: Checkout repository
+        if: ${{ !inputs.check_only }}
+        uses: actions/checkout@v3
+      - name: Setup Node.js
+        if: ${{ !inputs.check_only }}
+        uses: actions/setup-node@v3
+        with:
+          node-version: '18'
+      - name: Install dependencies
+        if: ${{ !inputs.check_only }}
+        run: npm install
+      - name: Run Puppeteer Script
+        if: ${{ !inputs.check_only }}
+        env:
+          REPORT_DATE: ${{ inputs.report_date }}
+          REPORT_START_DATETIME: ${{ steps.window.outputs.start }}
+          REPORT_END_DATETIME: ${{ steps.window.outputs.end }}
+          GPS_USER: ${{ secrets.GPS_USER }}
+          GPS_PASSWORD: ${{ secrets.GPS_PASSWORD }}
+          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+          EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
+        run: node index.js
+      - name: Upload Error Screenshot (Debug)
+        if: ${{ failure() && !inputs.check_only }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: error-debug-screenshot
+          path: error_debug.png
+          if-no-files-found: ignore
+          retention-days: 1
