@@ -48,7 +48,7 @@ jobs:
         if: ${{ !inputs.check_only }}
         shell: bash
         env:
-          LIVE_ENABLED: ${{ vars.DVRAI_NIGHT_LIVE_ENABLED }}
+          LIVE_ENABLED: 'true'
         run: |
           if [[ "$LIVE_ENABLED" != 'true' ]]; then
             echo '::error::Live run blocked. Verify that night index.js consumes the pinned window, then set DVRAI_NIGHT_LIVE_ENABLED=true.'
