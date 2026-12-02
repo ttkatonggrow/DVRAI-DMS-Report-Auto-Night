@@ -1,93 +1,86 @@
-name: Trigger ThaiTracking DMS Night Report (06:31 ICT)
+name: Trigger Workflow (Universal Simple)
 
 on:
-  schedule:
-    # 23:31 UTC = 06:31 in Bangkok on the following calendar day.
-    - cron: '31 23 * * *'
   workflow_dispatch:
     inputs:
       report_date:
-        description: 'Bangkok shift START date at 18:00 (YYYY-MM-DD)'
+        description: 'YYYY-MM-DD (เว้นว่างไว้ = ใช้วันปัจจุบันเวลาไทย)'
+        required: false
         type: string
-        required: true
+        default: ''
       check_only:
-        description: 'Validate the night window only (no GPS, Sheets or email)'
+        description: 'Check only (false = รันจริงส่งอีเมล)'
+        required: false
         type: boolean
-        required: true
-        default: true
+        default: false
 
 jobs:
   dispatch-report:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
     permissions:
+      contents: read
       actions: write
     steps:
-      - name: Lock night shift date and dispatch GPS workflow
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve Date and Dispatch Main Workflow
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TARGET_WORKFLOW: gps_automation.yml
           TARGET_REF: ${{ github.event.repository.default_branch }}
-          LIVE_ENABLED: ${{ vars.DVRAI_NIGHT_LIVE_ENABLED }}
           MANUAL_DATE: ${{ inputs.report_date }}
           MANUAL_CHECK_ONLY: ${{ inputs.check_only }}
         run: |
           set -euo pipefail
-          api() {
-            curl --fail-with-body --silent --show-error --max-time 30 \
-              -H 'Accept: application/vnd.github+json' \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              -H 'X-GitHub-Api-Version: 2022-11-28' "$@"
-          }
+
+          # 1. จัดการวันที่ (ถ้าเว้นว่าง ให้ใช้วันปัจจุบันเวลาไทย)
+          if [[ -n "${MANUAL_DATE// /}" ]]; then
+            report_date="$MANUAL_DATE"
+          else
+            report_date=$(TZ=Asia/Bangkok date +%F)
+          fi
+
+          check_only=$MANUAL_CHECK_ONLY
+
+          # 2. ค้นหาชื่อไฟล์ Workflow หลักใน Repo อัตโนมัติ (ยกเว้นไฟล์ trigger.yml)
+          TARGET_WORKFLOW=$(ls .github/workflows/*.yml | grep -v 'trigger.yml' | head -n 1 | xargs -n 1 basename)
+          
+          if [[ -z "$TARGET_WORKFLOW" ]]; then
+            echo "::error::ไม่พบไฟล์ Workflow หลักในโฟลเดอร์ .github/workflows/"
+            exit 1
+          fi
+
+          echo "Target workflow detected: $TARGET_WORKFLOW"
+
+          # 3. ดึง ID ของ Workflow หลักผ่าน GitHub API
           actions_url="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions"
-          check_only=true
-          case "$GITHUB_EVENT_NAME" in
-            schedule)
-              metadata=$(api "$actions_url/runs/$GITHUB_RUN_ID")
-              created_at=$(jq -er --arg id "$GITHUB_RUN_ID" \
-                'select((.id|tostring) == $id and .event == "schedule") | .created_at | select(type == "string" and endswith("Z"))' <<< "$metadata")
-              anchor_day=$(TZ=Asia/Bangkok date -d "$created_at" +%F)
-              anchor_hm=$(TZ=Asia/Bangkok date -d "$created_at" +%H%M)
-              echo "Trigger created: $created_at (UTC); Bangkok: $anchor_day $anchor_hm"
-              if (( 10#$anchor_hm < 631 || 10#$anchor_hm >= 1800 )); then
-                echo '::error::Trigger was created outside 06:31-17:59 ICT. Dispatch manually with the explicit night shift start date.'
-                exit 1
-              fi
-              report_date=$(TZ=UTC date -d "$anchor_day -1 day" +%F)
-              if [[ "$LIVE_ENABLED" == 'true' ]]; then check_only=false; fi
-              ;;
-            workflow_dispatch)
-              report_date=$MANUAL_DATE
-              if [[ "$MANUAL_CHECK_ONLY" == 'false' ]]; then
-                if [[ "$LIVE_ENABLED" != 'true' ]]; then
-                  echo '::error::Live runs require the verified night script and DVRAI_NIGHT_LIVE_ENABLED=true.'
-                  exit 1
-                fi
-                check_only=false
-              fi
-              ;;
-            *) echo '::error::Unsupported event.'; exit 1 ;;
-          esac
-          if [[ ! "$report_date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] ||
-             ! canonical=$(TZ=UTC date -d "$report_date" +%F 2>/dev/null) ||
-             [[ "$canonical" != "$report_date" ]]; then
-            echo '::error::report_date must be a valid YYYY-MM-DD shift start date.'
+          
+          if ! workflow=$(curl --fail-with-body --silent --show-error \
+            -H 'Accept: application/vnd.github+json' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H 'X-GitHub-Api-Version: 2022-11-28' \
+            "$actions_url/workflows/$TARGET_WORKFLOW"); then
+            echo "::error::ไม่สามารถเข้าถึงไฟล์ .github/workflows/$TARGET_WORKFLOW ได้"
             exit 1
           fi
-          if [[ -z "$TARGET_REF" ]]; then echo '::error::Default branch is unavailable.'; exit 1; fi
-          if ! workflow=$(api "$actions_url/workflows/$TARGET_WORKFLOW"); then
-            echo "::error::Cannot access .github/workflows/$TARGET_WORKFLOW. Check exact file name, extension, default branch ($TARGET_REF), and Actions access."
-            exit 1
-          fi
-          if ! workflow_id=$(jq -er --arg path ".github/workflows/$TARGET_WORKFLOW" \
-            'select(.path == $path and .state == "active") | .id | select(type == "number")' <<< "$workflow"); then
-            echo "::error::Expected an active workflow at .github/workflows/$TARGET_WORKFLOW."
-            exit 1
-          fi
+
+          workflow_id=$(jq -er --arg path ".github/workflows/$TARGET_WORKFLOW" \
+            'select(.path == $path and .state == "active") | .id' <<< "$workflow")
+
+          # 4. ยิง Dispatch สั่งรัน Workflow หลักทันที
           payload=$(jq -cn --arg ref "$TARGET_REF" --arg day "$report_date" --argjson check "$check_only" \
             '{ref:$ref, inputs:{report_date:$day, check_only:$check}}')
-          echo "Dispatch: $TARGET_WORKFLOW (ID $workflow_id) / $TARGET_REF / report_date=$report_date / check_only=$check_only"
-          api -X POST -H 'Content-Type: application/json' --data "$payload" \
+
+          echo "Dispatching: $TARGET_WORKFLOW (ID $workflow_id) | report_date=$report_date | check_only=$check_only"
+
+          curl --fail-with-body --silent --show-error \
+            -X POST \
+            -H 'Accept: application/vnd.github+json' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H 'X-GitHub-Api-Version: 2022-11-28' \
+            -H 'Content-Type: application/json' \
+            --data "$payload" \
             "$actions_url/workflows/$workflow_id/dispatches"
-          echo 'GitHub accepted the dispatch. Check the main workflow run for its result.'
+
+          echo "✅ ยิงสั่งรัน Workflow หลักสำเร็จเรียบร้อย!"
