@@ -34,7 +34,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          # 1. จัดการวันที่ (ถ้าเว้นว่าง ให้ใช้วันปัจจุบันเวลาไทย)
+          # 1. จัดการเรื่องวันที่
           if [[ -n "${MANUAL_DATE// /}" ]]; then
             report_date="$MANUAL_DATE"
           else
@@ -43,8 +43,8 @@ jobs:
 
           check_only=$MANUAL_CHECK_ONLY
 
-          # 2. ค้นหาชื่อไฟล์ Workflow หลักใน Repo อัตโนมัติ (ยกเว้นไฟล์ trigger.yml)
-          TARGET_WORKFLOW=$(ls .github/workflows/*.yml | grep -v 'trigger.yml' | head -n 1 | xargs -n 1 basename)
+          # 2. ค้นหาชื่อไฟล์ Workflow หลัก (ข้าม trigger.yml และไฟล์ keep-alive ทั้งหมด)
+          TARGET_WORKFLOW=$(ls .github/workflows/*.yml | grep -E -v 'trigger|keep-alive|auto-keep-alive' | head -n 1 | xargs -n 1 basename)
           
           if [[ -z "$TARGET_WORKFLOW" ]]; then
             echo "::error::ไม่พบไฟล์ Workflow หลักในโฟลเดอร์ .github/workflows/"
@@ -68,7 +68,7 @@ jobs:
           workflow_id=$(jq -er --arg path ".github/workflows/$TARGET_WORKFLOW" \
             'select(.path == $path and .state == "active") | .id' <<< "$workflow")
 
-          # 4. ยิง Dispatch สั่งรัน Workflow หลักทันที
+          # 4. ยิง Dispatch สั่งรัน Workflow หลัก
           payload=$(jq -cn --arg ref "$TARGET_REF" --arg day "$report_date" --argjson check "$check_only" \
             '{ref:$ref, inputs:{report_date:$day, check_only:$check}}')
 
@@ -83,4 +83,4 @@ jobs:
             --data "$payload" \
             "$actions_url/workflows/$workflow_id/dispatches"
 
-          echo "✅ ยิงสั่งรัน Workflow หลักสำเร็จเรียบร้อย!"
+          echo "✅ ยิงสั่งรัน Workflow หลัก ($TARGET_WORKFLOW) สำเร็จเรียบร้อย!"
