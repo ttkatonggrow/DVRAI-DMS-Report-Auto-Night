@@ -1,10 +1,10 @@
-name: Trigger Workflow (Universal Simple)
+name: Trigger Workflow (Universal Night)
 
 on:
   workflow_dispatch:
     inputs:
       report_date:
-        description: 'YYYY-MM-DD (เว้นว่างไว้ = ใช้วันปัจจุบันเวลาไทย)'
+        description: 'YYYY-MM-DD (เว้นว่างไว้ = ใช้วันเมื่อวานเวลาไทย)'
         required: false
         type: string
         default: ''
@@ -34,11 +34,11 @@ jobs:
         run: |
           set -euo pipefail
 
-          # 1. จัดการเรื่องวันที่
+          # 1. จัดการเรื่องวันที่สำหรับกะดึก: ถ้าระบุมาให้ใช้วันนั้น ถ้าเว้นว่างให้ใช้ "เมื่อวาน" (วันที่เริ่มกะ 18:00)
           if [[ -n "${MANUAL_DATE// /}" ]]; then
             report_date="$MANUAL_DATE"
           else
-            report_date=$(TZ=Asia/Bangkok date +%F)
+            report_date=$(TZ=Asia/Bangkok date -d "yesterday" +%F)
           fi
 
           check_only=$MANUAL_CHECK_ONLY
