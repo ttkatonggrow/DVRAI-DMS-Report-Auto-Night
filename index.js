@@ -19,6 +19,9 @@ const config = {
     googleSheetTabName: 'YAWNING_BEHAVIOR_DASHBOARD' // เปลี่ยนชื่อให้ตรงกับชื่อแท็บ (Sheet) ของคุณที่ด้านล่างสุดของเว็บ
 };
 
+const PORTAL_URL = 'https://site.gpslccm.com/';
+const LOGIN_URL = 'https://dvrai.net/808gps/login.html';
+
 const downloadPath = path.resolve(__dirname, 'downloads');
 const defaultDownloadPath = path.join(os.homedir(), 'Downloads');
 
@@ -541,11 +544,89 @@ async function configurePage(targetPage, downloadDir) {
     } catch (e) { }
 }
 
+// ค้นหาแท็บที่เปิดหน้า Login อยู่แล้วจากทุกแท็บ (ไล่จากแท็บล่าสุดก่อน)
+async function findLoginPage(browser) {
+    const pages = await browser.pages();
+    for (let i = pages.length - 1; i >= 0; i--) {
+        const p = pages[i];
+        try {
+            const url = p.url() || '';
+            if (url.includes('dvrai.net') || url.includes('808gps/login.html')) {
+                return p;
+            }
+        } catch (e) {}
+    }
+    return null;
+}
+
+// รอและตรวจว่าหลังคลิกแล้วเปลี่ยนหน้าในแท็บเดิมหรือเปิดแท็บใหม่
+async function waitForLoginTransition(activePage, browser, beforeTargets, urlBeforeClick, timeoutMs = 15000) {
+    const deadline = Date.now() + timeoutMs;
+    let detectedNewPage = null;
+
+    const onTargetCreated = async (target) => {
+        try {
+            if (target.type() === 'page' && !beforeTargets.has(target)) {
+                const newPage = await target.page();
+                if (newPage) detectedNewPage = newPage;
+            }
+        } catch (e) {}
+    };
+
+    browser.on('targetcreated', onTargetCreated);
+    try {
+        while (Date.now() < deadline) {
+            // 1) เจอแท็บที่ไป dvrai.net / 808gps/login.html แล้ว
+            const loginTab = await findLoginPage(browser);
+            if (loginTab) {
+                return { status: 'found_login_url', page: loginTab };
+            }
+
+            // 2) เจอแท็บใหม่ที่เพิ่งเปิดและกำลังเปลี่ยน URL
+            if (!detectedNewPage) {
+                const newTarget = browser.targets().find(
+                    t => t.type() === 'page' && !beforeTargets.has(t)
+                );
+                if (newTarget) {
+                    detectedNewPage = await newTarget.page().catch(() => null);
+                }
+            }
+            if (detectedNewPage) {
+                const newUrl = detectedNewPage.url() || '';
+                if (newUrl && newUrl !== 'about:blank' && newUrl !== urlBeforeClick) {
+                    return { status: 'new_tab_navigated', page: detectedNewPage };
+                }
+            }
+
+            // 3) แท็บเดิมเปลี่ยน URL แล้ว
+            const currentUrl = activePage.url() || '';
+            if (currentUrl && currentUrl !== urlBeforeClick) {
+                return { status: 'same_tab_navigated', page: activePage };
+            }
+
+            // 4) เจอช่อง captcha (#lwm) ในหน้าเดิมแล้ว
+            const hasCaptcha = await activePage.$('#lwm').catch(() => null);
+            if (hasCaptcha) {
+                return { status: 'captcha_found', page: activePage };
+            }
+
+            await new Promise(r => setTimeout(r, 500));
+        }
+
+        if (detectedNewPage) {
+            return { status: 'new_tab_timeout', page: detectedNewPage };
+        }
+        return { status: 'stuck', page: activePage };
+    } finally {
+        browser.removeListener('targetcreated', onTargetCreated);
+    }
+}
+
 // NEW: 3 ขั้นตอนใหม่ก่อนเข้าหน้า Login (site.gpslccm.com -> ปิด Popup -> กด LOGIN เข้าสู่ระบบ)
 async function openLoginPageFromPortal(activePage, browser, downloadDir) {
     // 1. เข้าเว็บหลัก
-    console.log('1. Opening landing page: https://site.gpslccm.com/');
-    await activePage.goto('https://site.gpslccm.com/', { waitUntil: 'networkidle2', timeout: 60000 });
+    console.log(`1. Opening landing page: ${PORTAL_URL}`);
+    await activePage.goto(PORTAL_URL, { waitUntil: 'networkidle2', timeout: 60000 });
 
     // 2. รอ 5 วินาที แล้วกดปิดหน้าต่าง (ปุ่ม X)
     console.log('2. Waiting 5 seconds before closing popup...');
@@ -570,13 +651,19 @@ async function openLoginPageFromPortal(activePage, browser, downloadDir) {
                 svg.querySelector('path[stroke-width="2.5"]')
             ) || svgs[0];
 
-            return targetSvg.closest('button, a, [role="button"]') || targetSvg;
+            return targetSvg.closest('button, a, [role="button"], [onclick]') || targetSvg.parentElement || targetSvg;
         });
 
         const el = handle.asElement();
         if (el) {
             try {
-                await el.click();
+                await el.evaluate(node => {
+                    if (typeof node.click === 'function') {
+                        node.click();
+                    } else {
+                        node.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+                    }
+                });
                 closeClicked = true;
                 console.log('   Clicked: Popup Close Button (X)');
             } finally {
@@ -596,12 +683,13 @@ async function openLoginPageFromPortal(activePage, browser, downloadDir) {
     console.log('3. Waiting 5 seconds before clicking LOGIN button...');
     await new Promise(r => setTimeout(r, 5000));
 
-    const pagesBeforeClick = await browser.pages();
-    const pageCountBefore = pagesBeforeClick.length;
     const urlBeforeClick = activePage.url();
+    const beforeTargets = new Set(browser.targets());
 
-    let loginBtnClicked = false;
+    let clickedInfo = null;
+    let loginHandle = null;
     const loginDeadline = Date.now() + 15000;
+
     while (Date.now() < loginDeadline) {
         const handle = await activePage.evaluateHandle(() => {
             const spans = Array.from(document.querySelectorAll('span')).filter(span => {
@@ -618,53 +706,103 @@ async function openLoginPageFromPortal(activePage, browser, downloadDir) {
                 span.classList.contains('font-black')
             ) || spans[0];
 
-            return targetSpan.closest('button, a, [role="button"]') || targetSpan;
+            return targetSpan.closest('a, button, [role="button"], [onclick]') || targetSpan;
         });
 
         const el = handle.asElement();
         if (el) {
-            try {
-                await el.click();
-                loginBtnClicked = true;
-                console.log('   Clicked: LOGIN เข้าสู่ระบบ');
-            } finally {
-                await handle.dispose();
-            }
+            loginHandle = el;
+            clickedInfo = await el.evaluate(node => {
+                node.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+                const rect = node.getBoundingClientRect();
+                const cx = rect.left + rect.width / 2;
+                const cy = rect.top + rect.height / 2;
+                const topEl = document.elementFromPoint(cx, cy);
+                const isCovered = !!(topEl && topEl !== node && !node.contains(topEl));
+                const anchor = node.tagName === 'A' ? node : node.closest('a');
+                const cls = (topEl && typeof topEl.className === 'string') ? topEl.className.split(' ').slice(0, 3).join('.') : '';
+                return {
+                    tag: node.tagName,
+                    href: anchor ? (anchor.getAttribute('href') || '') : '',
+                    resolvedHref: anchor ? (anchor.href || '') : '',
+                    target: anchor ? (anchor.getAttribute('target') || '') : '',
+                    isCovered,
+                    coveredBy: isCovered ? `${topEl.tagName}${cls ? '.' + cls : ''}` : ''
+                };
+            });
+            console.log(`   Found LOGIN element: ${JSON.stringify(clickedInfo)}`);
             break;
         }
         await handle.dispose();
         await new Promise(r => setTimeout(r, 500));
     }
 
-    if (!loginBtnClicked) {
+    if (!loginHandle) {
         throw new Error('Could not find "LOGIN เข้าสู่ระบบ" button.');
     }
 
-    // รองรับทั้งกรณีเปิดหน้า Login ในแท็บใหม่ และเปลี่ยนหน้าในแท็บเดิม
-    const waitStart = Date.now();
-    while (Date.now() - waitStart < 15000) {
-        const currentPages = await browser.pages();
-        if (currentPages.length > pageCountBefore) {
-            const newPage = currentPages[currentPages.length - 1];
-            console.log(`   Detected new login tab: ${newPage.url()}`);
-            await configurePage(newPage, downloadDir);
-            if (!newPage.url() || newPage.url() === 'about:blank') {
-                await newPage.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {});
-            }
-            return newPage;
+    // คลิกครั้งที่ 1: ถ้าถูกบังให้ใช้ DOM click ทะลุฉากหลัง
+    try {
+        if (clickedInfo.isCovered) {
+            console.log(`   ⚠️ LOGIN button is covered by <${clickedInfo.coveredBy}> — using DOM click.`);
+            await loginHandle.evaluate(node => node.click());
+        } else {
+            await loginHandle.click();
         }
-        if (activePage.url() !== urlBeforeClick) {
-            console.log(`   Navigated in same tab to: ${activePage.url()}`);
-            return activePage;
-        }
-        const hasCaptcha = await activePage.$('#lwm').catch(() => null);
-        if (hasCaptcha) {
-            return activePage;
-        }
-        await new Promise(r => setTimeout(r, 500));
+        console.log('   Clicked (attempt 1): LOGIN เข้าสู่ระบบ');
+    } catch (e) {
+        console.log(`   Mouse click failed (${e.message}), trying DOM click...`);
+        await loginHandle.evaluate(node => node.click());
     }
 
-    return activePage;
+    let transition = await waitForLoginTransition(activePage, browser, beforeTargets, urlBeforeClick, 12000);
+    console.log(`   Transition after click 1: ${transition.status} -> ${transition.page.url()}`);
+
+    // คลิกครั้งที่ 2: ถ้ายังอยู่ที่ URL เดิม ให้ยิง DOM click ซ้ำ
+    if (transition.status === 'stuck') {
+        console.log('   Still on old URL. Retrying with direct DOM click...');
+        await loginHandle.evaluate(node => {
+            const target = node.closest('a, button, [role="button"], [onclick]') || node;
+            target.click();
+        }).catch(() => {});
+
+        transition = await waitForLoginTransition(activePage, browser, beforeTargets, urlBeforeClick, 12000);
+        console.log(`   Transition after click 2: ${transition.status} -> ${transition.page.url()}`);
+    }
+
+    await loginHandle.dispose().catch(() => {});
+
+    let resultPage = transition.page;
+    if (resultPage !== activePage) {
+        await configurePage(resultPage, downloadDir);
+        const curUrl = resultPage.url() || '';
+        if (!curUrl || curUrl === 'about:blank') {
+            await resultPage.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
+        }
+    }
+
+    // Fallback สุดท้าย: หากกดแล้วเว็บยังไม่เปลี่ยนไป dvrai.net ให้เข้าตรงผ่าน href หรือ LOGIN_URL พร้อมส่ง referer เดิม
+    const onLoginUrl = resultPage.url().includes('dvrai.net') || resultPage.url().includes('808gps/login.html');
+    const hasCaptcha = await resultPage.$('#lwm').catch(() => null);
+    if (!onLoginUrl && !hasCaptcha) {
+        const isValidHref =
+            clickedInfo.href &&
+            !clickedInfo.href.startsWith('#') &&
+            !clickedInfo.href.toLowerCase().startsWith('javascript:') &&
+            clickedInfo.resolvedHref.startsWith('http') &&
+            clickedInfo.resolvedHref.replace(/\/$/, '') !== urlBeforeClick.replace(/\/$/, '');
+
+        const fallbackUrl = isValidHref ? clickedInfo.resolvedHref : LOGIN_URL;
+        console.log(`   ⚠️ Still on old URL (${resultPage.url()}). Navigating directly to: ${fallbackUrl}`);
+        await activePage.goto(fallbackUrl, {
+            waitUntil: 'domcontentloaded',
+            timeout: 60000,
+            referer: PORTAL_URL
+        });
+        resultPage = activePage;
+    }
+
+    return resultPage;
 }
 
 (async () => {
@@ -718,11 +856,26 @@ async function openLoginPageFromPortal(activePage, browser, downloadDir) {
 
                 // เข้าผ่าน 3 ขั้นตอนใหม่ในครั้งแรก (หรือถ้ายังไปไม่ถึงหน้า Login)
                 if (!hasReachedLogin) {
-                    page = await openLoginPageFromPortal(page, browser, downloadPath);
+                    const existingLoginTab = await findLoginPage(browser);
+                    if (existingLoginTab) {
+                        page = existingLoginTab;
+                        await configurePage(page, downloadPath);
+                    } else {
+                        page = await openLoginPageFromPortal(page, browser, downloadPath);
+                    }
                     loginPageUrl = page.url();
                     console.log(`   Current Login URL: ${loginPageUrl}`);
                 } else {
-                    await page.goto(loginPageUrl, { waitUntil: 'networkidle0' });
+                    await page.goto(loginPageUrl || LOGIN_URL, { waitUntil: 'networkidle2', timeout: 60000 });
+                }
+
+                // ยืนยันอีกรอบว่าอยู่หน้า Login จริงก่อนรอ #lwm
+                if (!page.url().includes('dvrai.net') && !page.url().includes('808gps/login.html')) {
+                    const hasCaptchaNow = await page.$('#lwm').catch(() => null);
+                    if (!hasCaptchaNow) {
+                        await page.goto(LOGIN_URL, { waitUntil: 'domcontentloaded', timeout: 60000, referer: PORTAL_URL });
+                        loginPageUrl = page.url();
+                    }
                 }
 
                 try {
