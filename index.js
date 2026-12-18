@@ -544,6 +544,36 @@ async function configurePage(targetPage, downloadDir) {
     } catch (e) { }
 }
 
+// ค้นหา element แรกที่มองเห็นจริงจากรายการ selector (รองรับทั้ง CSS และ xpath/ โดยไม่ต้องใช้ Locator API)
+async function findVisibleElement(targetPage, selectors, totalTimeoutMs = 15000) {
+    const deadline = Date.now() + totalTimeoutMs;
+    while (Date.now() < deadline) {
+        for (const selector of selectors) {
+            try {
+                const el = await targetPage.$(selector);
+                if (!el) continue;
+                const isVisible = await el.evaluate(node => {
+                    const rect = node.getBoundingClientRect();
+                    const style = window.getComputedStyle(node);
+                    return (
+                        rect.width > 0 &&
+                        rect.height > 0 &&
+                        style.visibility !== 'hidden' &&
+                        style.display !== 'none' &&
+                        parseFloat(style.opacity || '1') > 0
+                    );
+                }).catch(() => false);
+                if (isVisible) {
+                    return { element: el, selector };
+                }
+                await el.dispose().catch(() => {});
+            } catch (e) {}
+        }
+        await new Promise(r => setTimeout(r, 300));
+    }
+    return null;
+}
+
 // ค้นหาแท็บที่เปิดหน้า Login อยู่แล้วจากทุกแท็บ (ไล่จากแท็บล่าสุดก่อน)
 async function findLoginPage(browser) {
     const pages = await browser.pages();
@@ -560,7 +590,7 @@ async function findLoginPage(browser) {
 }
 
 // รอและตรวจว่าหลังคลิกแล้วเปลี่ยนหน้าในแท็บเดิมหรือเปิดแท็บใหม่
-async function waitForLoginTransition(activePage, browser, beforeTargets, urlBeforeClick, timeoutMs = 15000) {
+async function waitForLoginTransition(activePage, browser, beforeTargets, urlBeforeClick, timeoutMs = 15000, controller = null) {
     const deadline = Date.now() + timeoutMs;
     let detectedNewPage = null;
 
@@ -575,7 +605,7 @@ async function waitForLoginTransition(activePage, browser, beforeTargets, urlBef
 
     browser.on('targetcreated', onTargetCreated);
     try {
-        while (Date.now() < deadline) {
+        while (Date.now() < deadline && !(controller && controller.stopped)) {
             // 1) เจอแท็บที่ไป dvrai.net / 808gps/login.html แล้ว
             const loginTab = await findLoginPage(browser);
             if (loginTab) {
@@ -610,7 +640,7 @@ async function waitForLoginTransition(activePage, browser, beforeTargets, urlBef
                 return { status: 'captcha_found', page: activePage };
             }
 
-            await new Promise(r => setTimeout(r, 500));
+            await new Promise(r => setTimeout(r, 400));
         }
 
         if (detectedNewPage) {
@@ -622,20 +652,72 @@ async function waitForLoginTransition(activePage, browser, beforeTargets, urlBef
     }
 }
 
-// NEW: 3 ขั้นตอนใหม่ก่อนเข้าหน้า Login (site.gpslccm.com -> ปิด Popup -> กด LOGIN เข้าสู่ระบบ)
+// 3 ขั้นตอนก่อนเข้าหน้า Login (ใช้ selector จาก F12 Recorder: #sitePopupModal -> #portalLoginDestination)
 async function openLoginPageFromPortal(activePage, browser, downloadDir) {
     // 1. เข้าเว็บหลัก
     console.log(`1. Opening landing page: ${PORTAL_URL}`);
     await activePage.goto(PORTAL_URL, { waitUntil: 'networkidle2', timeout: 60000 });
 
-    // 2. รอ 5 วินาที แล้วกดปิดหน้าต่าง (ปุ่ม X)
-    console.log('2. Waiting 5 seconds before closing popup...');
+    // 2. รอ 5 วินาที แล้วกดปิดหน้าต่าง (#sitePopupModal)
+    console.log('2. Waiting 5 seconds before closing popup (#sitePopupModal)...');
     await new Promise(r => setTimeout(r, 5000));
 
+    const closeSelectors = [
+        '#sitePopupModal div.popup-card-panel > button',
+        'div.popup-card-panel > button',
+        'xpath/' + '//*[@id="sitePopupModal"]/div[2]/button'
+    ];
+
+    const isPopupClosed = async () => {
+        return activePage.waitForFunction(() => {
+            const modal = document.querySelector('#sitePopupModal');
+            if (!modal) return true;
+            const rect = modal.getBoundingClientRect();
+            const style = window.getComputedStyle(modal);
+            return (
+                style.display === 'none' ||
+                style.visibility === 'hidden' ||
+                parseFloat(style.opacity || '1') === 0 ||
+                rect.width === 0 ||
+                rect.height === 0
+            );
+        }, { timeout: 2500 }).then(() => true).catch(() => false);
+    };
+
     let closeClicked = false;
-    const closeDeadline = Date.now() + 10000;
-    while (Date.now() < closeDeadline) {
-        const handle = await activePage.evaluateHandle(() => {
+    const closeFound = await findVisibleElement(activePage, closeSelectors, 10000);
+    if (closeFound) {
+        const closeEl = closeFound.element;
+        try {
+            try {
+                await closeEl.click();
+                console.log(`   Clicked popup close button (${closeFound.selector})`);
+            } catch (e) {
+                console.log(`   Mouse click failed (${e.message}), trying DOM click...`);
+                await closeEl.evaluate(node => node.click());
+            }
+
+            let closed = await isPopupClosed();
+            if (!closed) {
+                console.log('   #sitePopupModal still visible — retrying close with DOM click...');
+                await closeEl.evaluate(node => {
+                    if (typeof node.click === 'function') {
+                        node.click();
+                    } else {
+                        node.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+                    }
+                }).catch(() => {});
+                closed = await isPopupClosed();
+            }
+
+            closeClicked = true;
+            console.log(closed ? '   ✅ #sitePopupModal closed.' : '   ⚠️ #sitePopupModal may still be visible.');
+        } finally {
+            await closeEl.dispose().catch(() => {});
+        }
+    } else {
+        // สำรอง: ค้นหาจาก SVG ปุ่ม X เดิมหากหน้าเว็บเปลี่ยน class
+        const svgHandle = await activePage.evaluateHandle(() => {
             const svgs = Array.from(document.querySelectorAll('svg')).filter(svg => {
                 const pathEl = svg.querySelector('path[d="M6 18L18 6M6 6l12 12"]');
                 if (!pathEl) return false;
@@ -644,135 +726,116 @@ async function openLoginPageFromPortal(activePage, browser, downloadDir) {
                 return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
             });
             if (svgs.length === 0) return null;
-
-            const targetSvg = svgs.find(svg =>
-                svg.classList.contains('w-5') &&
-                svg.classList.contains('h-5') &&
-                svg.querySelector('path[stroke-width="2.5"]')
-            ) || svgs[0];
-
-            return targetSvg.closest('button, a, [role="button"], [onclick]') || targetSvg.parentElement || targetSvg;
+            return svgs[0].closest('button, a, [role="button"], [onclick]') || svgs[0].parentElement || svgs[0];
         });
-
-        const el = handle.asElement();
-        if (el) {
+        const svgEl = svgHandle.asElement();
+        if (svgEl) {
             try {
-                await el.evaluate(node => {
-                    if (typeof node.click === 'function') {
-                        node.click();
-                    } else {
-                        node.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
-                    }
-                });
+                await svgEl.evaluate(node => node.click());
                 closeClicked = true;
-                console.log('   Clicked: Popup Close Button (X)');
+                console.log('   Clicked popup close button (SVG fallback)');
             } finally {
-                await handle.dispose();
+                await svgHandle.dispose().catch(() => {});
             }
-            break;
+        } else {
+            await svgHandle.dispose().catch(() => {});
+            console.warn('   ⚠️ Popup close button not found (continuing to step 3).');
         }
-        await handle.dispose();
-        await new Promise(r => setTimeout(r, 500));
     }
 
-    if (!closeClicked) {
-        console.warn('   ⚠️ Popup close button not found (continuing to step 3).');
-    }
-
-    // 3. รอ 5 วินาที แล้วกดปุ่ม LOGIN เข้าสู่ระบบ
-    console.log('3. Waiting 5 seconds before clicking LOGIN button...');
+    // 3. รอ 5 วินาที แล้วกดปุ่ม #portalLoginDestination พร้อมดัก waitForNavigation แบบเดียวกับ F12
+    console.log('3. Waiting 5 seconds before clicking #portalLoginDestination...');
     await new Promise(r => setTimeout(r, 5000));
 
+    const loginSelectors = [
+        '#portalLoginDestination',
+        'xpath/' + '//*[@id="portalLoginDestination"]'
+    ];
+
+    const loginFound = await findVisibleElement(activePage, loginSelectors, 15000);
+    if (!loginFound) {
+        throw new Error('Could not find "#portalLoginDestination" button.');
+    }
+
+    const loginHandle = loginFound.element;
     const urlBeforeClick = activePage.url();
     const beforeTargets = new Set(browser.targets());
 
-    let clickedInfo = null;
-    let loginHandle = null;
-    const loginDeadline = Date.now() + 15000;
+    const clickedInfo = await loginHandle.evaluate(node => {
+        node.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+        const rect = node.getBoundingClientRect();
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+        const topEl = document.elementFromPoint(cx, cy);
+        const isCovered = !!(topEl && topEl !== node && !node.contains(topEl));
+        const anchor = node.tagName === 'A' ? node : node.closest('a');
+        const cls = (topEl && typeof topEl.className === 'string') ? topEl.className.split(' ').slice(0, 3).join('.') : '';
+        return {
+            tag: node.tagName,
+            href: anchor ? (anchor.getAttribute('href') || '') : '',
+            resolvedHref: anchor ? (anchor.href || '') : '',
+            target: anchor ? (anchor.getAttribute('target') || '') : '',
+            isCovered,
+            coveredBy: isCovered ? `${topEl.tagName}${cls ? '.' + cls : ''}` : ''
+        };
+    });
+    console.log(`   Found #portalLoginDestination (${loginFound.selector}): ${JSON.stringify(clickedInfo)}`);
 
-    while (Date.now() < loginDeadline) {
-        const handle = await activePage.evaluateHandle(() => {
-            const spans = Array.from(document.querySelectorAll('span')).filter(span => {
-                const text = (span.textContent || '').replace(/\s+/g, ' ').trim();
-                if (!text.includes('LOGIN เข้าสู่ระบบ')) return false;
-                const rect = span.getBoundingClientRect();
-                const style = window.getComputedStyle(span);
-                return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
-            });
-            if (spans.length === 0) return null;
+    // ตั้ง waitForNavigation รอไว้ก่อนคลิก (ตรงกับ flow ของ F12 Recorder)
+    const controller = { stopped: false };
+    const navPromise = activePage
+        .waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 25000 })
+        .then(() => ({ status: 'same_tab_nav_done', page: activePage }))
+        .catch(err => ({ status: 'same_tab_nav_timeout', error: err.message, page: activePage }));
+    const pollPromise = waitForLoginTransition(activePage, browser, beforeTargets, urlBeforeClick, 25000, controller);
 
-            const targetSpan = spans.find(span =>
-                (span.textContent || '').replace(/\s+/g, ' ').trim() === 'LOGIN เข้าสู่ระบบ' &&
-                span.classList.contains('font-black')
-            ) || spans[0];
-
-            return targetSpan.closest('a, button, [role="button"], [onclick]') || targetSpan;
-        });
-
-        const el = handle.asElement();
-        if (el) {
-            loginHandle = el;
-            clickedInfo = await el.evaluate(node => {
-                node.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
-                const rect = node.getBoundingClientRect();
-                const cx = rect.left + rect.width / 2;
-                const cy = rect.top + rect.height / 2;
-                const topEl = document.elementFromPoint(cx, cy);
-                const isCovered = !!(topEl && topEl !== node && !node.contains(topEl));
-                const anchor = node.tagName === 'A' ? node : node.closest('a');
-                const cls = (topEl && typeof topEl.className === 'string') ? topEl.className.split(' ').slice(0, 3).join('.') : '';
-                return {
-                    tag: node.tagName,
-                    href: anchor ? (anchor.getAttribute('href') || '') : '',
-                    resolvedHref: anchor ? (anchor.href || '') : '',
-                    target: anchor ? (anchor.getAttribute('target') || '') : '',
-                    isCovered,
-                    coveredBy: isCovered ? `${topEl.tagName}${cls ? '.' + cls : ''}` : ''
-                };
-            });
-            console.log(`   Found LOGIN element: ${JSON.stringify(clickedInfo)}`);
-            break;
-        }
-        await handle.dispose();
-        await new Promise(r => setTimeout(r, 500));
-    }
-
-    if (!loginHandle) {
-        throw new Error('Could not find "LOGIN เข้าสู่ระบบ" button.');
-    }
-
-    // คลิกครั้งที่ 1: ถ้าถูกบังให้ใช้ DOM click ทะลุฉากหลัง
     try {
         if (clickedInfo.isCovered) {
-            console.log(`   ⚠️ LOGIN button is covered by <${clickedInfo.coveredBy}> — using DOM click.`);
+            console.log(`   ⚠️ #portalLoginDestination is covered by <${clickedInfo.coveredBy}> — using DOM click.`);
             await loginHandle.evaluate(node => node.click());
         } else {
             await loginHandle.click();
         }
-        console.log('   Clicked (attempt 1): LOGIN เข้าสู่ระบบ');
+        console.log('   Clicked (attempt 1): #portalLoginDestination');
     } catch (e) {
-        console.log(`   Mouse click failed (${e.message}), trying DOM click...`);
-        await loginHandle.evaluate(node => node.click());
+        if ((activePage.url() || '') === urlBeforeClick) {
+            console.log(`   Mouse click failed (${e.message}), trying DOM click...`);
+            await loginHandle.evaluate(node => node.click()).catch(() => {});
+        }
     }
 
-    let transition = await waitForLoginTransition(activePage, browser, beforeTargets, urlBeforeClick, 12000);
+    let transition = await Promise.race([navPromise, pollPromise]);
+    controller.stopped = true;
     console.log(`   Transition after click 1: ${transition.status} -> ${transition.page.url()}`);
 
-    // คลิกครั้งที่ 2: ถ้ายังอยู่ที่ URL เดิม ให้ยิง DOM click ซ้ำ
-    if (transition.status === 'stuck') {
-        console.log('   Still on old URL. Retrying with direct DOM click...');
-        await loginHandle.evaluate(node => {
-            const target = node.closest('a, button, [role="button"], [onclick]') || node;
-            target.click();
-        }).catch(() => {});
+    // หาก URL ในแท็บเดิมเปลี่ยนแล้วแต่ยังโหลดไม่จบ ให้รอ navPromise จน domcontentloaded
+    if (transition.status === 'same_tab_navigated') {
+        const settled = await navPromise;
+        console.log(`   Navigation settled: ${settled.status} -> ${activePage.url()}`);
+        transition = settled;
+    }
 
-        transition = await waitForLoginTransition(activePage, browser, beforeTargets, urlBeforeClick, 12000);
+    // คลิกครั้งที่ 2: ถ้ายังอยู่ที่ URL เดิม ให้ยิง DOM click ซ้ำ
+    const stillOnPortal = (transition.page.url() || '').indexOf('site.gpslccm.com') !== -1;
+    const hasCaptchaAfterClick1 = await transition.page.$('#lwm').catch(() => null);
+    if ((transition.status === 'stuck' || transition.status === 'same_tab_nav_timeout') && stillOnPortal && !hasCaptchaAfterClick1) {
+        console.log('   Still on old URL. Retrying #portalLoginDestination with direct DOM click...');
+        const retryController = { stopped: false };
+        const retryNav = activePage
+            .waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 15000 })
+            .then(() => ({ status: 'same_tab_nav_done', page: activePage }))
+            .catch(() => ({ status: 'same_tab_nav_timeout', page: activePage }));
+        const retryPoll = waitForLoginTransition(activePage, browser, beforeTargets, urlBeforeClick, 15000, retryController);
+
+        await loginHandle.evaluate(node => node.click()).catch(() => {});
+        transition = await Promise.race([retryNav, retryPoll]);
+        retryController.stopped = true;
         console.log(`   Transition after click 2: ${transition.status} -> ${transition.page.url()}`);
     }
 
     await loginHandle.dispose().catch(() => {});
 
-    let resultPage = transition.page;
+    let resultPage = await findLoginPage(browser) || transition.page;
     if (resultPage !== activePage) {
         await configurePage(resultPage, downloadDir);
         const curUrl = resultPage.url() || '';
