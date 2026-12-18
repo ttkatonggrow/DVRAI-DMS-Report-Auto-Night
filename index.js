@@ -24,6 +24,18 @@ const LOGIN_URL = 'https://dvrai.net/808gps/login.html';
 const PORTAL_DEBUG_PATH = path.resolve(__dirname, 'portal_debug.png');
 const LOGIN_DEBUG_PATH = path.resolve(__dirname, 'login_debug.png');
 
+const LOGIN_SPAN_SELECTORS = [
+    '#btnLoginSubmit > span.text-xs.sm\\:text-\\[14px\\].xl\\:text-\\[16px\\].font-black.tracking-wider.whitespace-nowrap',
+    'xpath/' + '//*[@id="btnLoginSubmit"]/span[2]',
+    'xpath/' + '/html/body/header/div/div/div[2]/div/div/div[3]/div[2]/a/span[2]'
+];
+
+const LOGIN_FALLBACK_SELECTORS = [
+    '#btnLoginSubmit',
+    '#portalLoginDestination',
+    'xpath/' + '//*[@id="btnLoginSubmit"]'
+];
+
 const downloadPath = path.resolve(__dirname, 'downloads');
 const defaultDownloadPath = path.join(os.homedir(), 'Downloads');
 
@@ -598,6 +610,40 @@ function attachPortalMonitor(targetPage) {
     };
 }
 
+// ค้นหา element แรกที่มองเห็นจริงจากรายการ selector
+async function findVisibleBySelectors(targetPage, selectors, timeoutMs = 8000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        for (const selector of selectors) {
+            try {
+                const elements = await targetPage.$$(selector);
+                for (const el of elements) {
+                    const isVisible = await el.evaluate(node => {
+                        const rect = node.getBoundingClientRect();
+                        const st = window.getComputedStyle(node);
+                        return (
+                            rect.width > 0 &&
+                            rect.height > 0 &&
+                            st.display !== 'none' &&
+                            st.visibility !== 'hidden' &&
+                            parseFloat(st.opacity || '1') > 0
+                        );
+                    }).catch(() => false);
+                    if (isVisible) {
+                        for (const other of elements) {
+                            if (other !== el) await other.dispose().catch(() => {});
+                        }
+                        return { element: el, selector };
+                    }
+                    await el.dispose().catch(() => {});
+                }
+            } catch (e) {}
+        }
+        await new Promise(r => setTimeout(r, 400));
+    }
+    return null;
+}
+
 // ค้นหาแท็บที่เปิดหน้า Login อยู่แล้วจากทุกแท็บ (ไล่จากแท็บล่าสุดก่อน)
 async function findLoginPage(browser) {
     const pages = await browser.pages();
@@ -672,7 +718,7 @@ async function waitForLoginTransition(activePage, browser, beforeTargets, urlBef
     }
 }
 
-// ตรวจสอบสภาพปุ่ม Login และตัวเลือกบนหน้า Portal (แบบไม่ใช้ {} กัน GitHub Actions mask)
+// ตรวจสอบสภาพปุ่ม #btnLoginSubmit / span[2] / #portalLoginDestination และ control บนหน้า Portal
 async function getPortalLoginState(activePage) {
     return withTimeout(activePage.evaluate(() => {
         const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
@@ -685,6 +731,7 @@ async function getPortalLoginState(activePage) {
 
         const dest = document.querySelector('#portalLoginDestination');
         const btn = document.querySelector('#btnLoginSubmit');
+        const span2 = document.querySelector('#btnLoginSubmit > span:nth-of-type(2)');
 
         const destInfo = dest ? {
             exists: true,
@@ -707,8 +754,15 @@ async function getPortalLoginState(activePage) {
             cursor: btnStyle ? btnStyle.cursor : '',
             ariaDisabled: btn.getAttribute('aria-disabled') || '',
             className: (typeof btn.className === 'string' ? btn.className : '').slice(0, 180),
-            html: (btn.outerHTML || '').replace(/\s+/g, ' ').slice(0, 320)
+            html: (btn.outerHTML || '').replace(/\s+/g, ' ').slice(0, 400)
         } : { exists: false, visible: false, href: '', hasHref: false, onclick: '', opacity: '', pointerEvents: '', cursor: '', ariaDisabled: '', className: '', html: '' };
+
+        const span2Info = span2 ? {
+            exists: true,
+            visible: isVis(span2),
+            text: clean(span2.textContent).slice(0, 60),
+            className: (typeof span2.className === 'string' ? span2.className : '').slice(0, 180)
+        } : { exists: false, visible: false, text: '', className: '' };
 
         const controls = Array.from(document.querySelectorAll('select, input[type="checkbox"], input[type="radio"], input[type="text"], input[type="search"], button'))
             .filter(el => isVis(el))
@@ -726,18 +780,18 @@ async function getPortalLoginState(activePage) {
             });
 
         const dvraiLinks = Array.from(document.querySelectorAll('a[href*="dvrai"], a[href*="808gps"]'))
-            .slice(0, 5)
-            .map(a => `${a.id || 'no-id'} href=${a.getAttribute('href')}`);
+            .map(a => a.href || '')
+            .filter(href => href.startsWith('http'))
+            .slice(0, 5);
 
-        const ready =
-            destInfo.visible ||
-            (btnInfo.exists && btnInfo.visible && parseFloat(btnInfo.opacity || '0') > 0.7 && btnInfo.pointerEvents !== 'none' && btnInfo.ariaDisabled !== 'true');
+        const btnReady = btnInfo.exists && btnInfo.visible && parseFloat(btnInfo.opacity || '0') > 0.7 && btnInfo.pointerEvents !== 'none' && btnInfo.ariaDisabled !== 'true';
+        const ready = btnReady || destInfo.visible;
 
-        return { ready, destInfo, btnInfo, controls, dvraiLinks };
+        return { ready, btnReady, destInfo, btnInfo, span2Info, controls, dvraiLinks };
     }), 4000, 'getPortalLoginState');
 }
 
-// พิมพ์ข้อมูลสภาพหน้า Portal ลง Log แบบอ่านง่าย (ไม่ใช้ JSON braces)
+// พิมพ์ข้อมูลสภาพหน้า Portal ลง Log (ไม่ใช้ JSON braces เพื่อกัน GitHub Actions mask)
 async function logPortalDiagnostics(activePage) {
     const frames = activePage.frames();
     console.log(`   [DEBUG] Current URL: ${activePage.url()} | Frames: ${frames.length}`);
@@ -752,7 +806,8 @@ async function logPortalDiagnostics(activePage) {
             console.log(`   [DEBUG]   destHTML: ${st.destInfo.html}`);
             console.log(`   [DEBUG]   destParentHTML: ${st.destInfo.parentHtml}`);
         }
-        console.log(`   [DEBUG] #btnLoginSubmit exists=${st.btnInfo.exists} visible=${st.btnInfo.visible} hasHref=${st.btnInfo.hasHref} href="${st.btnInfo.href}" opacity=${st.btnInfo.opacity} pointerEvents=${st.btnInfo.pointerEvents} cursor=${st.btnInfo.cursor} ariaDisabled="${st.btnInfo.ariaDisabled}"`);
+        console.log(`   [DEBUG] #btnLoginSubmit exists=${st.btnInfo.exists} visible=${st.btnInfo.visible} btnReady=${st.btnReady} hasHref=${st.btnInfo.hasHref} href="${st.btnInfo.href}" opacity=${st.btnInfo.opacity} pointerEvents=${st.btnInfo.pointerEvents} cursor=${st.btnInfo.cursor} ariaDisabled="${st.btnInfo.ariaDisabled}"`);
+        console.log(`   [DEBUG] #btnLoginSubmit span[2] exists=${st.span2Info.exists} visible=${st.span2Info.visible} text="${st.span2Info.text}"`);
         if (st.btnInfo.exists) {
             console.log(`   [DEBUG]   btnOnclick="${st.btnInfo.onclick}"`);
             console.log(`   [DEBUG]   btnClass="${st.btnInfo.className}"`);
@@ -808,7 +863,68 @@ async function gotoWithRedirectLog(targetPage, url, referer) {
     return targetPage;
 }
 
-// 3 ขั้นตอนก่อนเข้าหน้า Login (site.gpslccm.com -> ปิด #sitePopupModal -> รอปุ่ม Login พร้อม -> กดเข้าหน้า Login)
+// คลิกปุ่ม Login พร้อมรองรับทั้งเปลี่ยนหน้าในแท็บเดิมและเปิดแท็บใหม่
+async function clickAndWaitLogin(activePage, browser, downloadDir, elementHandle, label, waitMs) {
+    const urlBeforeClick = activePage.url();
+    const beforeTargets = new Set(browser.targets());
+
+    const coverInfo = await elementHandle.evaluate(node => {
+        node.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+        const rect = node.getBoundingClientRect();
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+        const topEl = document.elementFromPoint(cx, cy);
+        const isCovered = !!(topEl && topEl !== node && !node.contains(topEl));
+        const cls = (topEl && typeof topEl.className === 'string') ? topEl.className.split(' ').slice(0, 3).join('.') : '';
+        return {
+            isCovered,
+            coveredBy: isCovered ? `${topEl.tagName}${cls ? '.' + cls : ''}` : ''
+        };
+    }).catch(() => ({ isCovered: false, coveredBy: '' }));
+
+    const controller = { stopped: false };
+    const navPromise = activePage
+        .waitForNavigation({ waitUntil: 'domcontentloaded', timeout: waitMs })
+        .then(() => ({ status: 'same_tab_nav_done', page: activePage }))
+        .catch(() => ({ status: 'same_tab_nav_timeout', page: activePage }));
+    const pollPromise = waitForLoginTransition(activePage, browser, beforeTargets, urlBeforeClick, waitMs, controller);
+
+    try {
+        if (coverInfo.isCovered) {
+            console.log(`   ⚠️ ${label} covered by <${coverInfo.coveredBy}> — using DOM click.`);
+            await elementHandle.evaluate(node => node.click());
+        } else {
+            await elementHandle.click();
+        }
+        console.log(`   Clicked: ${label}`);
+    } catch (e) {
+        if ((activePage.url() || '') === urlBeforeClick) {
+            console.log(`   Mouse click failed (${e.message}) — trying DOM click on ${label}...`);
+            await elementHandle.evaluate(node => node.click()).catch(() => {});
+        }
+    }
+
+    let transition = await Promise.race([navPromise, pollPromise]);
+    controller.stopped = true;
+    console.log(`   Transition after ${label}: ${transition.status} -> ${transition.page.url()}`);
+
+    if (transition.status === 'same_tab_navigated') {
+        transition = await navPromise;
+        console.log(`   Navigation settled: ${transition.status} -> ${activePage.url()}`);
+    }
+
+    const resultPage = await findLoginPage(browser) || transition.page;
+    if (resultPage !== activePage) {
+        await configurePage(resultPage, downloadDir);
+        const curUrl = resultPage.url() || '';
+        if (!curUrl || curUrl === 'about:blank') {
+            await resultPage.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
+        }
+    }
+    return resultPage;
+}
+
+// 3 ขั้นตอนก่อนเข้าหน้า Login (site.gpslccm.com -> ปิด #sitePopupModal -> กด #btnLoginSubmit > span[2])
 async function openLoginPageFromPortal(activePage, browser, downloadDir) {
     const monitor = attachPortalMonitor(activePage);
     try {
@@ -826,24 +942,19 @@ async function openLoginPageFromPortal(activePage, browser, downloadDir) {
             'xpath/' + '//*[@id="sitePopupModal"]/div[2]/button'
         ];
 
-        let closeClicked = false;
-        for (const selector of closeSelectors) {
+        const closeFound = await findVisibleBySelectors(activePage, closeSelectors, 8000);
+        if (closeFound) {
             try {
-                const el = await activePage.$(selector);
-                if (!el) continue;
                 try {
-                    await el.click();
+                    await closeFound.element.click();
                 } catch (e) {
-                    await el.evaluate(node => node.click());
+                    await closeFound.element.evaluate(node => node.click());
                 }
-                console.log(`   Clicked popup close button (${selector})`);
-                closeClicked = true;
-                await el.dispose().catch(() => {});
-                break;
-            } catch (e) {}
-        }
+                console.log(`   Clicked popup close button (${closeFound.selector})`);
+            } finally {
+                await closeFound.element.dispose().catch(() => {});
+            }
 
-        if (closeClicked) {
             const closed = await activePage.waitForFunction(() => {
                 const modal = document.querySelector('#sitePopupModal');
                 if (!modal) return true;
@@ -856,17 +967,17 @@ async function openLoginPageFromPortal(activePage, browser, downloadDir) {
             console.warn('   ⚠️ Popup close button not found (continuing to step 3).');
         }
 
-        // 3. รอ 5 วินาที และตรวจรอจนปุ่ม #portalLoginDestination หรือ #btnLoginSubmit พร้อมใช้งาน (สูงสุดอีก 15 วินาที)
-        console.log('3. Waiting 5 seconds before checking LOGIN button...');
+        // 3. รอ 5 วินาที แล้วเช็กความพร้อมของ #btnLoginSubmit (สูงสุดอีก 20 วินาที) ก่อนกด span[2]
+        console.log('3. Waiting 5 seconds before clicking #btnLoginSubmit > span[2]...');
         await new Promise(r => setTimeout(r, 5000));
 
         let portalState = null;
-        const readyDeadline = Date.now() + 15000;
+        const readyDeadline = Date.now() + 20000;
         while (Date.now() < readyDeadline) {
             try {
                 portalState = await getPortalLoginState(activePage);
                 if (portalState.ready) {
-                    console.log('   ✅ Login button/destination looks ready!');
+                    console.log('   ✅ Login button/destination is ready!');
                     break;
                 }
             } catch (e) {}
@@ -877,65 +988,55 @@ async function openLoginPageFromPortal(activePage, browser, downloadDir) {
         monitor.dump();
         await activePage.screenshot({ path: PORTAL_DEBUG_PATH, fullPage: true }).catch(() => {});
 
-        // เลือกตัวคลิกตามลำดับ: #portalLoginDestination (ถ้ามองเห็น) -> #btnLoginSubmit (ถ้ามี)
-        let targetSelector = null;
-        if (portalState && portalState.destInfo && portalState.destInfo.visible) {
-            targetSelector = '#portalLoginDestination';
-        } else if (portalState && portalState.btnInfo && portalState.btnInfo.exists && portalState.btnInfo.visible) {
-            targetSelector = '#btnLoginSubmit';
-        }
+        const waitMs = (portalState && portalState.ready) ? 20000 : 10000;
 
-        if (targetSelector) {
-            const btnLooksReady = portalState && portalState.ready;
-            const waitMs = btnLooksReady ? 20000 : 8000;
-            const urlBeforeClick = activePage.url();
-            const beforeTargets = new Set(browser.targets());
-
-            console.log(`   Attempting click on ${targetSelector} (ready=${!!btnLooksReady}, wait=${waitMs}ms)...`);
-            const el = await activePage.$(targetSelector);
-            if (el) {
-                const controller = { stopped: false };
-                const navPromise = activePage
-                    .waitForNavigation({ waitUntil: 'domcontentloaded', timeout: waitMs })
-                    .then(() => ({ status: 'same_tab_nav_done', page: activePage }))
-                    .catch(() => ({ status: 'same_tab_nav_timeout', page: activePage }));
-                const pollPromise = waitForLoginTransition(activePage, browser, beforeTargets, urlBeforeClick, waitMs, controller);
-
-                try {
-                    await el.click();
-                } catch (e) {
-                    await el.evaluate(node => node.click()).catch(() => {});
-                }
-                await el.dispose().catch(() => {});
-
-                let transition = await Promise.race([navPromise, pollPromise]);
-                controller.stopped = true;
-                console.log(`   Transition after click: ${transition.status} -> ${transition.page.url()}`);
-
-                if (transition.status === 'same_tab_navigated') {
-                    transition = await navPromise;
-                    console.log(`   Navigation settled: ${transition.status} -> ${activePage.url()}`);
-                }
-
-                const resultPage = await findLoginPage(browser) || transition.page;
-                if (resultPage !== activePage) {
-                    await configurePage(resultPage, downloadDir);
-                    const curUrl = resultPage.url() || '';
-                    if (!curUrl || curUrl === 'about:blank') {
-                        await resultPage.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
-                    }
-                }
-
+        // ครั้งที่ 1: คลิกตรงที่ span[2] ตาม selector ที่ให้มา
+        const spanFound = await findVisibleBySelectors(activePage, LOGIN_SPAN_SELECTORS, 6000);
+        if (spanFound) {
+            try {
+                const resultPage = await clickAndWaitLogin(
+                    activePage,
+                    browser,
+                    downloadDir,
+                    spanFound.element,
+                    `LOGIN span[2] (${spanFound.selector})`,
+                    waitMs
+                );
                 const hasLwmNow = await resultPage.$('#lwm').catch(() => null);
                 if (resultPage.url().includes('dvrai.net') || resultPage.url().includes('808gps/login.html') || hasLwmNow) {
                     return resultPage;
                 }
+            } finally {
+                await spanFound.element.dispose().catch(() => {});
+            }
+        } else {
+            console.warn('   ⚠️ None of the span[2] selectors matched a visible element.');
+        }
+
+        // ครั้งที่ 2: ถ้ายังไม่เปลี่ยนหน้า ให้ลองคลิกตัวแม่ #btnLoginSubmit หรือ #portalLoginDestination
+        const fallbackFound = await findVisibleBySelectors(activePage, LOGIN_FALLBACK_SELECTORS, 4000);
+        if (fallbackFound) {
+            try {
+                const resultPage = await clickAndWaitLogin(
+                    activePage,
+                    browser,
+                    downloadDir,
+                    fallbackFound.element,
+                    `Fallback (${fallbackFound.selector})`,
+                    10000
+                );
+                const hasLwmNow = await resultPage.$('#lwm').catch(() => null);
+                if (resultPage.url().includes('dvrai.net') || resultPage.url().includes('808gps/login.html') || hasLwmNow) {
+                    return resultPage;
+                }
+            } finally {
+                await fallbackFound.element.dispose().catch(() => {});
             }
         }
 
-        // ถ้าคลิกแล้วยังอยู่หน้า Portal: ลองตรวจลิงก์ dvrai.net ที่พบบนหน้า หรือเข้าตรงพร้อมแกะรอย Redirect
+        // ครั้งที่ 3: ถ้าคลิกแล้วยังอยู่หน้า Portal ให้เข้าตรงพร้อมแกะรอย HTTP Redirect
         const fallbackUrl = (portalState && portalState.dvraiLinks && portalState.dvraiLinks.length > 0)
-            ? portalState.dvraiLinks[0].split(' href=')[1]
+            ? portalState.dvraiLinks[0]
             : LOGIN_URL;
 
         console.log(`   ⚠️ Portal did not transition to login page. Checking direct navigation with redirect log...`);
@@ -980,6 +1081,11 @@ async function openLoginPageFromPortal(activePage, browser, downloadDir) {
 
     let page = await browser.newPage();
     await configurePage(page, downloadPath);
+
+    try {
+        const context = browser.defaultBrowserContext();
+        await context.overridePermissions('http://cctvwli.com:3001', ['automatic-downloads']);
+    } catch(e) { console.log('   Warning: Permission override failed:', e.message); }
 
     try {
         let isLoggedIn = false;
