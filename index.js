@@ -526,6 +526,147 @@ async function clickByXPath(page, xpath, description = 'Element', timeout = 1000
     }
 }
 
+// NEW: ตั้งค่าหน้าเว็บและ Download Behavior (ใช้ร่วมกันทั้งแท็บแรกและแท็บใหม่)
+async function configurePage(targetPage, downloadDir) {
+    await targetPage.setViewport({ width: 1920, height: 1080 });
+    await targetPage.setExtraHTTPHeaders({
+        'Accept-Language': 'th-TH,th;q=0.9,en;q=0.8'
+    });
+    targetPage.setDefaultTimeout(60000);
+
+    try {
+        const client = await targetPage.target().createCDPSession();
+        await client.send('Page.setDownloadBehavior', { behavior: 'allow', downloadPath: downloadDir });
+        await client.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloadDir, eventsEnabled: true });
+    } catch (e) { }
+}
+
+// NEW: 3 ขั้นตอนใหม่ก่อนเข้าหน้า Login (site.gpslccm.com -> ปิด Popup -> กด LOGIN เข้าสู่ระบบ)
+async function openLoginPageFromPortal(activePage, browser, downloadDir) {
+    // 1. เข้าเว็บหลัก
+    console.log('1. Opening landing page: https://site.gpslccm.com/');
+    await activePage.goto('https://site.gpslccm.com/', { waitUntil: 'networkidle2', timeout: 60000 });
+
+    // 2. รอ 5 วินาที แล้วกดปิดหน้าต่าง (ปุ่ม X)
+    console.log('2. Waiting 5 seconds before closing popup...');
+    await new Promise(r => setTimeout(r, 5000));
+
+    let closeClicked = false;
+    const closeDeadline = Date.now() + 10000;
+    while (Date.now() < closeDeadline) {
+        const handle = await activePage.evaluateHandle(() => {
+            const svgs = Array.from(document.querySelectorAll('svg')).filter(svg => {
+                const pathEl = svg.querySelector('path[d="M6 18L18 6M6 6l12 12"]');
+                if (!pathEl) return false;
+                const rect = svg.getBoundingClientRect();
+                const style = window.getComputedStyle(svg);
+                return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+            });
+            if (svgs.length === 0) return null;
+
+            const targetSvg = svgs.find(svg =>
+                svg.classList.contains('w-5') &&
+                svg.classList.contains('h-5') &&
+                svg.querySelector('path[stroke-width="2.5"]')
+            ) || svgs[0];
+
+            return targetSvg.closest('button, a, [role="button"]') || targetSvg;
+        });
+
+        const el = handle.asElement();
+        if (el) {
+            try {
+                await el.click();
+                closeClicked = true;
+                console.log('   Clicked: Popup Close Button (X)');
+            } finally {
+                await handle.dispose();
+            }
+            break;
+        }
+        await handle.dispose();
+        await new Promise(r => setTimeout(r, 500));
+    }
+
+    if (!closeClicked) {
+        console.warn('   ⚠️ Popup close button not found (continuing to step 3).');
+    }
+
+    // 3. รอ 5 วินาที แล้วกดปุ่ม LOGIN เข้าสู่ระบบ
+    console.log('3. Waiting 5 seconds before clicking LOGIN button...');
+    await new Promise(r => setTimeout(r, 5000));
+
+    const pagesBeforeClick = await browser.pages();
+    const pageCountBefore = pagesBeforeClick.length;
+    const urlBeforeClick = activePage.url();
+
+    let loginBtnClicked = false;
+    const loginDeadline = Date.now() + 15000;
+    while (Date.now() < loginDeadline) {
+        const handle = await activePage.evaluateHandle(() => {
+            const spans = Array.from(document.querySelectorAll('span')).filter(span => {
+                const text = (span.textContent || '').replace(/\s+/g, ' ').trim();
+                if (!text.includes('LOGIN เข้าสู่ระบบ')) return false;
+                const rect = span.getBoundingClientRect();
+                const style = window.getComputedStyle(span);
+                return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+            });
+            if (spans.length === 0) return null;
+
+            const targetSpan = spans.find(span =>
+                (span.textContent || '').replace(/\s+/g, ' ').trim() === 'LOGIN เข้าสู่ระบบ' &&
+                span.classList.contains('font-black')
+            ) || spans[0];
+
+            return targetSpan.closest('button, a, [role="button"]') || targetSpan;
+        });
+
+        const el = handle.asElement();
+        if (el) {
+            try {
+                await el.click();
+                loginBtnClicked = true;
+                console.log('   Clicked: LOGIN เข้าสู่ระบบ');
+            } finally {
+                await handle.dispose();
+            }
+            break;
+        }
+        await handle.dispose();
+        await new Promise(r => setTimeout(r, 500));
+    }
+
+    if (!loginBtnClicked) {
+        throw new Error('Could not find "LOGIN เข้าสู่ระบบ" button.');
+    }
+
+    // รองรับทั้งกรณีเปิดหน้า Login ในแท็บใหม่ และเปลี่ยนหน้าในแท็บเดิม
+    const waitStart = Date.now();
+    while (Date.now() - waitStart < 15000) {
+        const currentPages = await browser.pages();
+        if (currentPages.length > pageCountBefore) {
+            const newPage = currentPages[currentPages.length - 1];
+            console.log(`   Detected new login tab: ${newPage.url()}`);
+            await configurePage(newPage, downloadDir);
+            if (!newPage.url() || newPage.url() === 'about:blank') {
+                await newPage.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {});
+            }
+            return newPage;
+        }
+        if (activePage.url() !== urlBeforeClick) {
+            console.log(`   Navigated in same tab to: ${activePage.url()}`);
+            return activePage;
+        }
+        const hasCaptcha = await activePage.$('#lwm').catch(() => null);
+        if (hasCaptcha) {
+            return activePage;
+        }
+        await new Promise(r => setTimeout(r, 500));
+    }
+
+    return activePage;
+}
+
 (async () => {
     console.log(`--- Started GPS Report Automation (Night Shift) [${new Date().toLocaleString()}] ---`);
     
@@ -557,34 +698,41 @@ async function clickByXPath(page, xpath, description = 'Element', timeout = 1000
         ]
     });
 
-    const page = await browser.newPage();
-    
-    await page.setExtraHTTPHeaders({
-        'Accept-Language': 'th-TH,th;q=0.9,en;q=0.8'
-    });
-    
-    try {
-        const client = await page.target().createCDPSession();
-        await client.send('Page.setDownloadBehavior', { behavior: 'allow', downloadPath: downloadPath });
-        await client.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloadPath, eventsEnabled: true }); 
-    } catch(e) { }
+    let page = await browser.newPage();
+    await configurePage(page, downloadPath);
 
     try {
         const context = browser.defaultBrowserContext();
         await context.overridePermissions('http://cctvwli.com:3001', ['automatic-downloads']);
     } catch(e) { console.log('   Warning: Permission override failed:', e.message); }
 
-    page.setDefaultTimeout(60000);
-
     try {
         let isLoggedIn = false;
+        let hasReachedLogin = false;
+        let loginPageUrl = '';
         const maxRetries = 20;
 
         for (let attempt = 1; attempt <= maxRetries; attempt++) {
             try {
                 console.log(`\n>>> Login Attempt ${attempt}/${maxRetries} <<<`);
-                await page.goto('https://dvrai.net/808gps/login.html', { waitUntil: 'networkidle0' });
-                await page.waitForSelector('#lwm'); 
+
+                // เข้าผ่าน 3 ขั้นตอนใหม่ในครั้งแรก (หรือถ้ายังไปไม่ถึงหน้า Login)
+                if (!hasReachedLogin) {
+                    page = await openLoginPageFromPortal(page, browser, downloadPath);
+                    loginPageUrl = page.url();
+                    console.log(`   Current Login URL: ${loginPageUrl}`);
+                } else {
+                    await page.goto(loginPageUrl, { waitUntil: 'networkidle0' });
+                }
+
+                try {
+                    await page.waitForSelector('#lwm', { timeout: hasReachedLogin ? 15000 : 60000 });
+                    hasReachedLogin = true;
+                } catch (waitErr) {
+                    hasReachedLogin = false;
+                    throw waitErr;
+                }
+
                 await new Promise(r => setTimeout(r, 2000)); 
                 
                 const captchaElement = await page.$('#lwm');
@@ -611,13 +759,16 @@ async function clickByXPath(page, xpath, description = 'Element', timeout = 1000
                     page.waitForNavigation({ waitUntil: 'networkidle0', timeout: 5000 }).catch(() => {})
                 ]);
 
-                if (!page.url().includes('login.html')) {
+                const stillHasLoginForm = await page.$('#loginAccount').catch(() => null);
+                if (!page.url().includes('login.html') && !stillHasLoginForm) {
                     console.log('   SUCCESS: Login Successful!');
                     isLoggedIn = true;
                     await new Promise(r => setTimeout(r, 10000));
                     break; 
                 }
-            } catch (err) { }
+            } catch (err) {
+                console.log(`   Retry reason: ${err.message}`);
+            }
         }
 
         if (!isLoggedIn) throw new Error(`Failed to login.`);
