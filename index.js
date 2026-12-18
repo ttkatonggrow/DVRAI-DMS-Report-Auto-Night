@@ -21,6 +21,8 @@ const config = {
 
 const PORTAL_URL = 'https://site.gpslccm.com/';
 const LOGIN_URL = 'https://dvrai.net/808gps/login.html';
+const PORTAL_DEBUG_PATH = path.resolve(__dirname, 'portal_debug.png');
+const LOGIN_DEBUG_PATH = path.resolve(__dirname, 'login_debug.png');
 
 const downloadPath = path.resolve(__dirname, 'downloads');
 const defaultDownloadPath = path.join(os.homedir(), 'Downloads');
@@ -56,8 +58,8 @@ async function waitForFileToDownload(timeout) {
                             const latest = validFiles
                                 .map(f => ({ name: f, path: path.join(dir, f), time: fs.statSync(path.join(dir, f)).mtime.getTime() }))
                                 .sort((a, b) => b.time - a.time)[0];
-                            
-                            if (latest && (Date.now() - latest.time < timeout + 60000)) { 
+
+                            if (latest && (Date.now() - latest.time < timeout + 60000)) {
                                 foundFile = latest; foundDir = dir; break;
                             }
                         }
@@ -68,7 +70,7 @@ async function waitForFileToDownload(timeout) {
             if (foundFile) {
                 const filePath = foundFile.path;
                 const size1 = fs.statSync(filePath).size;
-                
+
                 if (size1 > 0) {
                     console.log(`      Found potential file: ${foundFile.name} in ${foundDir}`);
                     setTimeout(() => {
@@ -82,7 +84,7 @@ async function waitForFileToDownload(timeout) {
                                 console.log(`      File still downloading (${size1} -> ${size2})...`);
                             }
                         }
-                    }, 5000); 
+                    }, 5000);
                     return;
                 }
             }
@@ -119,15 +121,12 @@ function formatSheet(worksheet) {
     });
 }
 
-// -------------------------------------------------------------
-// NEW: ตัวช่วยแปลงวันที่ (แก้ปัญหา Excel Serial Date 46180.878)
-// -------------------------------------------------------------
+// ตัวช่วยแปลงวันที่ (แก้ปัญหา Excel Serial Date 46180.878)
 function formatExcelDate(value) {
     let d;
     if (value instanceof Date) {
         d = value;
     } else if (typeof value === 'number' && value > 40000 && value < 60000) {
-        // สูตรคำนวณวันจาก Excel Serial Number (นับจากปี 1900)
         d = new Date((value - (25567 + 2)) * 86400 * 1000);
         d = new Date(d.getTime() + (d.getTimezoneOffset() * 60000));
     } else {
@@ -140,7 +139,7 @@ function formatExcelDate(value) {
     const hours = String(d.getHours()).padStart(2, '0');
     const minutes = String(d.getMinutes()).padStart(2, '0');
     const seconds = String(d.getSeconds()).padStart(2, '0');
-    
+
     return `${year}-${month}-${day} ${hours}:${minutes}:${seconds}`;
 }
 
@@ -150,7 +149,7 @@ async function processExcelFile(filePath) {
         console.log(`   Processing Excel file (with exceljs): ${filePath}`);
         const workbook = new ExcelJS.Workbook();
         const ext = path.extname(filePath).toLowerCase();
-        
+
         try {
             if (ext === '.csv') await workbook.csv.readFile(filePath);
             else await workbook.xlsx.readFile(filePath);
@@ -159,12 +158,12 @@ async function processExcelFile(filePath) {
             await workbook.csv.readFile(filePath);
         }
 
-        const worksheet = workbook.worksheets[0]; 
+        const worksheet = workbook.worksheets[0];
         if (!worksheet) {
             console.warn('   No worksheet found.');
             return { filePath, pivotData: {}, rawData: [] };
         }
-        
+
         const firstRow = worksheet.getRow(1);
         const headers = [];
         firstRow.eachCell((cell, colNumber) => {
@@ -182,41 +181,33 @@ async function processExcelFile(filePath) {
         });
 
         if (licensePlateIndex === -1) licensePlateIndex = 1;
-        if (reportTypeIndex === -1) reportTypeIndex = 2; // Column B ใน Excel (Index 2 ใน exceljs)
+        if (reportTypeIndex === -1) reportTypeIndex = 2;
 
-        // --- ดึงข้อมูล Raw Data เพื่อเอาไปใส่ Google Sheets ---
         const rawDataToUpload = [];
         const colCount = worksheet.columnCount;
-        
+
         worksheet.eachRow((row, rowNumber) => {
-            if (rowNumber === 1) return; // ข้าม Header (บรรทัดแรก)
-            
-            // อ่านค่าในคอลัมน์ชนิดรายงาน (คอลัมน์ B คือ index 2)
+            if (rowNumber === 1) return;
+
             const typeCell = row.getCell(reportTypeIndex);
             const reportType = typeCell.text ? typeCell.text.trim() : '';
-            
-            // เช็คเงื่อนไข: ดึงเฉพาะที่มีชนิดรายงานเป็น "แจ้งเตือนการหาวนอน" (หรือมีคำนี้อยู่)
+
             if (reportType.includes('แจ้งเตือนการหาวนอน') || reportType.includes('Yawning')) {
                 const rowData = [];
                 for (let c = 1; c <= colCount; c++) {
                     const cell = row.getCell(c);
                     let textVal = '';
-
-                    // ใช้ฟังก์ชันแปลงวันที่ที่เราสร้างไว้ด้านบน
                     const formattedDate = formatExcelDate(cell.value);
-                    
                     if (formattedDate) {
-                        textVal = formattedDate; // ได้วันที่ออกมาสวยงาม
+                        textVal = formattedDate;
                     } else {
-                        textVal = cell.text ? cell.text.trim() : ''; // ถ้าเป็นข้อความทั่วไป
+                        textVal = cell.text ? cell.text.trim() : '';
                     }
-                    
                     rowData.push(textVal);
                 }
                 rawDataToUpload.push(rowData);
             }
         });
-        // ------------------------------------------------
 
         formatSheet(worksheet);
 
@@ -224,18 +215,18 @@ async function processExcelFile(filePath) {
         const allTypes = new Set();
 
         worksheet.eachRow((row, rowNumber) => {
-            if (rowNumber === 1) return; 
+            if (rowNumber === 1) return;
 
             const plateCell = row.getCell(licensePlateIndex);
             const typeCell = row.getCell(reportTypeIndex);
-            
+
             const plate = plateCell.value ? plateCell.value.toString() : null;
             const type = typeCell.value ? typeCell.value.toString() : null;
 
             if (plate && type) {
                 if (!pivotData[plate]) pivotData[plate] = {};
                 if (!pivotData[plate][type]) pivotData[plate][type] = 0;
-                
+
                 pivotData[plate][type]++;
                 allTypes.add(type);
             }
@@ -269,11 +260,11 @@ async function processExcelFile(filePath) {
         if (path.extname(filePath) !== '.xlsx') {
             outputFilePath = filePath.substring(0, filePath.lastIndexOf('.')) + '.xlsx';
         }
-        
+
         await workbook.xlsx.writeFile(outputFilePath);
         console.log(`   Excel file processed and saved to: ${outputFilePath}`);
         console.log(`   Filtered ${rawDataToUpload.length} rows of 'แจ้งเตือนการหาวนอน' for Google Sheets.`);
-        
+
         return { filePath: outputFilePath, pivotData: pivotData, rawData: rawDataToUpload };
 
     } catch (error) {
@@ -285,7 +276,7 @@ async function processExcelFile(filePath) {
 // ฟังก์ชันสร้าง PDF (DMS Dashboard)
 async function generatePDFSummary(page, pivotData, dateStr) {
     console.log('   Generating PDF Summary Report...');
-    
+
     let yawningStats = [];
     let sleepingStats = [];
     let totalYawning = 0;
@@ -294,7 +285,7 @@ async function generatePDFSummary(page, pivotData, dateStr) {
     for (const [license, types] of Object.entries(pivotData)) {
         const yawn = types['แจ้งเตือนการหาวนอน'] || types['Yawning'] || 0;
         const sleep = types['แจ้งเตือนการหลับตา'] || types['Closing eyes'] || 0;
-        
+
         if (yawn > 0) { yawningStats.push({ license, count: yawn }); totalYawning += yawn; }
         if (sleep > 0) { sleepingStats.push({ license, count: sleep }); totalSleeping += sleep; }
     }
@@ -461,8 +452,6 @@ async function appendToGoogleSheet(dataToAppend) {
         });
 
         const sheets = google.sheets({ version: 'v4', auth });
-        
-        // กำหนดช่วง (Range) เช่น 'Sheet1!A:Z'
         const range = `${config.googleSheetTabName}!A:Z`;
 
         await sheets.spreadsheets.values.append({
@@ -493,7 +482,7 @@ async function sendEmail(subject, message, attachmentPaths = []) {
     });
 
     const attachments = attachmentPaths.filter(p => p && fs.existsSync(p)).map(p => ({
-        filename: path.basename(p), 
+        filename: path.basename(p),
         path: p
     }));
 
@@ -529,7 +518,18 @@ async function clickByXPath(page, xpath, description = 'Element', timeout = 1000
     }
 }
 
-// ตั้งค่าหน้าเว็บและ Download Behavior (ใช้ร่วมกันทั้งแท็บแรกและแท็บใหม่)
+// ตัวช่วยกันค้าง (เช่น Frame ที่โหลดไม่จบ)
+function withTimeout(promise, ms, label = 'operation') {
+    let timer;
+    const safePromise = Promise.resolve(promise);
+    safePromise.catch(() => {});
+    const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Timeout after ${ms}ms (${label})`)), ms);
+    });
+    return Promise.race([safePromise, timeoutPromise]).finally(() => clearTimeout(timer));
+}
+
+// ตั้งค่าหน้าเว็บและ Download Behavior
 async function configurePage(targetPage, downloadDir) {
     await targetPage.setViewport({ width: 1920, height: 1080 });
     await targetPage.setExtraHTTPHeaders({
@@ -542,6 +542,60 @@ async function configurePage(targetPage, downloadDir) {
         await client.send('Page.setDownloadBehavior', { behavior: 'allow', downloadPath: downloadDir });
         await client.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloadDir, eventsEnabled: true });
     } catch (e) { }
+}
+
+// ดัก Console Error, Page Error และ Network ที่พัง/Redirect บนหน้า Portal
+function attachPortalMonitor(targetPage) {
+    const entries = [];
+    const pushEntry = (line) => {
+        if (entries.length < 30) entries.push(line);
+    };
+
+    const onConsole = (msg) => {
+        const type = msg.type();
+        if (type === 'error' || type === 'warning') {
+            pushEntry(`CONSOLE_${type.toUpperCase()}: ${msg.text().replace(/\s+/g, ' ').slice(0, 180)}`);
+        }
+    };
+    const onPageError = (err) => {
+        pushEntry(`PAGE_ERROR: ${err.message.replace(/\s+/g, ' ').slice(0, 180)}`);
+    };
+    const onRequestFailed = (req) => {
+        const failure = req.failure();
+        pushEntry(`REQ_FAILED: ${failure ? failure.errorText : 'unknown'} ${req.url().slice(0, 150)}`);
+    };
+    const onResponse = (res) => {
+        const status = res.status();
+        const url = res.url();
+        if (status >= 400 || (status >= 300 && status < 400 && (url.includes('gpslccm.com') || url.includes('dvrai.net')))) {
+            const loc = res.headers()['location'] || '';
+            pushEntry(`HTTP_${status}: ${url.slice(0, 140)}${loc ? ' -> ' + loc.slice(0, 120) : ''}`);
+        }
+    };
+
+    targetPage.on('console', onConsole);
+    targetPage.on('pageerror', onPageError);
+    targetPage.on('requestfailed', onRequestFailed);
+    targetPage.on('response', onResponse);
+
+    return {
+        dump: () => {
+            if (entries.length === 0) {
+                console.log('   [NET/CONSOLE] No errors or 3xx/4xx/5xx recorded.');
+                return;
+            }
+            console.log(`   [NET/CONSOLE] Recorded ${entries.length} events:`);
+            for (const line of entries) {
+                console.log(`      ${line}`);
+            }
+        },
+        detach: () => {
+            targetPage.removeListener('console', onConsole);
+            targetPage.removeListener('pageerror', onPageError);
+            targetPage.removeListener('requestfailed', onRequestFailed);
+            targetPage.removeListener('response', onResponse);
+        }
+    };
 }
 
 // ค้นหาแท็บที่เปิดหน้า Login อยู่แล้วจากทุกแท็บ (ไล่จากแท็บล่าสุดก่อน)
@@ -618,399 +672,300 @@ async function waitForLoginTransition(activePage, browser, beforeTargets, urlBef
     }
 }
 
-// ค้นหา element ที่มองเห็นจริงแบบทะลุ Shadow DOM และทุก iframe
-async function findElementDeep(targetPage, spec, totalTimeoutMs = 15000) {
-    const deadline = Date.now() + totalTimeoutMs;
-    while (Date.now() < deadline) {
-        const frames = targetPage.frames();
-        for (const frame of frames) {
-            let handle = null;
-            try {
-                handle = await frame.evaluateHandle((s) => {
-                    const collectNodes = (root, selector, out = []) => {
-                        try {
-                            root.querySelectorAll(selector).forEach(el => out.push(el));
-                        } catch (e) {}
-                        const all = root.querySelectorAll('*');
-                        for (const node of all) {
-                            if (node.shadowRoot) {
-                                collectNodes(node.shadowRoot, selector, out);
-                            }
-                        }
-                        return out;
-                    };
+// ตรวจสอบสภาพปุ่ม Login และตัวเลือกบนหน้า Portal (แบบไม่ใช้ {} กัน GitHub Actions mask)
+async function getPortalLoginState(activePage) {
+    return withTimeout(activePage.evaluate(() => {
+        const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
+        const isVis = (el) => {
+            if (!el) return false;
+            const st = window.getComputedStyle(el);
+            const r = el.getBoundingClientRect();
+            return st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+        };
 
-                    const isElementVisible = (el) => {
-                        const style = window.getComputedStyle(el);
-                        if (style.display === 'none' || style.visibility === 'hidden') return false;
-                        if (parseFloat(style.opacity || '1') === 0) return false;
-                        const rect = el.getBoundingClientRect();
-                        if (rect.width > 0 && rect.height > 0) return true;
-                        if (style.display === 'contents') {
-                            return Array.from(el.children).some(child => isElementVisible(child));
-                        }
-                        return false;
-                    };
+        const dest = document.querySelector('#portalLoginDestination');
+        const btn = document.querySelector('#btnLoginSubmit');
 
-                    for (const css of (s.cssSelectors || [])) {
-                        const matches = collectNodes(document, css);
-                        const visible = matches.find(el => isElementVisible(el));
-                        if (visible) return visible;
-                    }
+        const destInfo = dest ? {
+            exists: true,
+            visible: isVis(dest),
+            display: window.getComputedStyle(dest).display,
+            text: clean(dest.textContent).slice(0, 60),
+            html: (dest.outerHTML || '').replace(/\s+/g, ' ').slice(0, 220),
+            parentHtml: (dest.parentElement ? dest.parentElement.outerHTML : '').replace(/\s+/g, ' ').slice(0, 260)
+        } : { exists: false, visible: false, display: '', text: '', html: '', parentHtml: '' };
 
-                    if (s.xpath) {
-                        try {
-                            const res = document.evaluate(
-                                s.xpath,
-                                document,
-                                null,
-                                XPathResult.ORDERED_NODE_SNAPSHOT_TYPE,
-                                null
-                            );
-                            for (let i = 0; i < res.snapshotLength; i++) {
-                                const node = res.snapshotItem(i);
-                                if (node && node.nodeType === 1 && isElementVisible(node)) {
-                                    return node;
-                                }
-                            }
-                        } catch (e) {}
-                    }
+        const btnStyle = btn ? window.getComputedStyle(btn) : null;
+        const btnInfo = btn ? {
+            exists: true,
+            visible: isVis(btn),
+            href: btn.getAttribute('href') || '',
+            hasHref: btn.hasAttribute('href'),
+            onclick: btn.getAttribute('onclick') || '',
+            opacity: btnStyle ? btnStyle.opacity : '',
+            pointerEvents: btnStyle ? btnStyle.pointerEvents : '',
+            cursor: btnStyle ? btnStyle.cursor : '',
+            ariaDisabled: btn.getAttribute('aria-disabled') || '',
+            className: (typeof btn.className === 'string' ? btn.className : '').slice(0, 180),
+            html: (btn.outerHTML || '').replace(/\s+/g, ' ').slice(0, 320)
+        } : { exists: false, visible: false, href: '', hasHref: false, onclick: '', opacity: '', pointerEvents: '', cursor: '', ariaDisabled: '', className: '', html: '' };
 
-                    if (s.textIncludes) {
-                        const candidates = collectNodes(document, 'a, button, [role="button"], [onclick], span');
-                        const visibleMatches = candidates.filter(el => {
-                            if (!isElementVisible(el)) return false;
-                            const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
-                            return txt.includes(s.textIncludes);
-                        });
-                        const exact = visibleMatches.find(el => {
-                            const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
-                            return txt === s.textIncludes;
-                        });
-                        const picked = exact || visibleMatches[0];
-                        if (picked) {
-                            return picked.closest('a, button, [role="button"], [onclick]') || picked;
-                        }
-                    }
+        const controls = Array.from(document.querySelectorAll('select, input[type="checkbox"], input[type="radio"], input[type="text"], input[type="search"], button'))
+            .filter(el => isVis(el))
+            .slice(0, 12)
+            .map(el => {
+                const tag = el.tagName;
+                const id = el.id || '';
+                const type = el.getAttribute('type') || '';
+                const text = clean(el.textContent).slice(0, 40);
+                const opts = tag === 'SELECT'
+                    ? Array.from(el.options).slice(0, 6).map(o => `${clean(o.text)}=${o.value}`).join('|')
+                    : '';
+                const checked = (type === 'checkbox' || type === 'radio') ? ` checked=${el.checked}` : '';
+                return `${tag} id="${id}" type="${type}"${checked} text="${text}"${opts ? ' opts=' + opts : ''}`;
+            });
 
-                    return null;
-                }, spec);
+        const dvraiLinks = Array.from(document.querySelectorAll('a[href*="dvrai"], a[href*="808gps"]'))
+            .slice(0, 5)
+            .map(a => `${a.id || 'no-id'} href=${a.getAttribute('href')}`);
 
-                const el = handle.asElement();
-                if (el) {
-                    return { element: el, frame };
-                }
-                await handle.dispose().catch(() => {});
-            } catch (e) {
-                if (handle) await handle.dispose().catch(() => {});
-            }
-        }
-        await new Promise(r => setTimeout(r, 400));
-    }
-    return null;
+        const ready =
+            destInfo.visible ||
+            (btnInfo.exists && btnInfo.visible && parseFloat(btnInfo.opacity || '0') > 0.7 && btnInfo.pointerEvents !== 'none' && btnInfo.ariaDisabled !== 'true');
+
+        return { ready, destInfo, btnInfo, controls, dvraiLinks };
+    }), 4000, 'getPortalLoginState');
 }
 
-// พิมพ์ข้อมูล DOM ลง Log ของ GitHub Actions เมื่อหา #portalLoginDestination ไม่เจอ
+// พิมพ์ข้อมูลสภาพหน้า Portal ลง Log แบบอ่านง่าย (ไม่ใช้ JSON braces)
 async function logPortalDiagnostics(activePage) {
     const frames = activePage.frames();
     console.log(`   [DEBUG] Current URL: ${activePage.url()} | Frames: ${frames.length}`);
     for (let i = 0; i < frames.length; i++) {
-        const frame = frames[i];
-        try {
-            const info = await frame.evaluate(() => {
-                const collect = (root, selector, out = [], inShadow = false) => {
-                    try {
-                        root.querySelectorAll(selector).forEach(el => out.push({ el, inShadow }));
-                    } catch (e) {}
-                    root.querySelectorAll('*').forEach(node => {
-                        if (node.shadowRoot) collect(node.shadowRoot, selector, out, true);
-                    });
-                    return out;
-                };
+        console.log(`   [DEBUG] Frame[${i}] URL: ${frames[i].url() || 'blank'}`);
+    }
 
-                const describe = (m) => {
-                    const r = m.el.getBoundingClientRect();
-                    const st = window.getComputedStyle(m.el);
-                    return {
-                        tag: m.el.tagName,
-                        id: m.el.id || '',
-                        text: (m.el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 40),
-                        href: m.el.getAttribute('href') || '',
-                        inShadow: m.inShadow,
-                        display: st.display,
-                        visibility: st.visibility,
-                        opacity: st.opacity,
-                        size: `${Math.round(r.width)}x${Math.round(r.height)}`
-                    };
-                };
-
-                const byId = collect(document, '#portalLoginDestination').map(describe);
-                const byText = collect(document, 'a, button, [role="button"], span')
-                    .filter(m => {
-                        const t = (m.el.textContent || '').replace(/\s+/g, ' ').trim().toUpperCase();
-                        return t.includes('LOGIN') || t.includes('เข้าสู่ระบบ');
-                    })
-                    .slice(0, 10)
-                    .map(describe);
-
-                return { title: document.title, byId, byText };
-            });
-            console.log(`   [DEBUG] Frame[${i}] (${frame.url() || 'blank'}) title="${info.title}"`);
-            console.log(`   [DEBUG]   #portalLoginDestination count=${info.byId.length}: ${JSON.stringify(info.byId)}`);
-            console.log(`   [DEBUG]   LOGIN/เข้าสู่ระบบ matches=${info.byText.length}: ${JSON.stringify(info.byText)}`);
-        } catch (e) {
-            console.log(`   [DEBUG] Frame[${i}] inspect error: ${e.message}`);
+    try {
+        const st = await getPortalLoginState(activePage);
+        console.log(`   [DEBUG] #portalLoginDestination exists=${st.destInfo.exists} visible=${st.destInfo.visible} display=${st.destInfo.display} text="${st.destInfo.text}"`);
+        if (st.destInfo.exists) {
+            console.log(`   [DEBUG]   destHTML: ${st.destInfo.html}`);
+            console.log(`   [DEBUG]   destParentHTML: ${st.destInfo.parentHtml}`);
         }
+        console.log(`   [DEBUG] #btnLoginSubmit exists=${st.btnInfo.exists} visible=${st.btnInfo.visible} hasHref=${st.btnInfo.hasHref} href="${st.btnInfo.href}" opacity=${st.btnInfo.opacity} pointerEvents=${st.btnInfo.pointerEvents} cursor=${st.btnInfo.cursor} ariaDisabled="${st.btnInfo.ariaDisabled}"`);
+        if (st.btnInfo.exists) {
+            console.log(`   [DEBUG]   btnOnclick="${st.btnInfo.onclick}"`);
+            console.log(`   [DEBUG]   btnClass="${st.btnInfo.className}"`);
+            console.log(`   [DEBUG]   btnHTML: ${st.btnInfo.html}`);
+        }
+        console.log(`   [DEBUG] dvrai/808gps links count=${st.dvraiLinks.length}: ${st.dvraiLinks.join(' || ')}`);
+        console.log(`   [DEBUG] Visible controls count=${st.controls.length}:`);
+        for (const c of st.controls) {
+            console.log(`      - ${c}`);
+        }
+    } catch (e) {
+        console.log(`   [DEBUG] Main frame inspect error: ${e.message}`);
     }
 }
 
-// 3 ขั้นตอนก่อนเข้าหน้า Login (site.gpslccm.com -> ปิด #sitePopupModal -> กด #portalLoginDestination)
-async function openLoginPageFromPortal(activePage, browser, downloadDir) {
-    // 1. เข้าเว็บหลัก
-    console.log(`1. Opening landing page: ${PORTAL_URL}`);
-    await activePage.goto(PORTAL_URL, { waitUntil: 'networkidle2', timeout: 60000 });
+// นำทางพร้อมแกะรอย HTTP Redirect chain และดูเนื้อหาหน้าปลายทางจริง
+async function gotoWithRedirectLog(targetPage, url, referer) {
+    console.log(`   -> Navigating to: ${url} (referer: ${referer || 'none'})`);
+    const opts = { waitUntil: 'domcontentloaded', timeout: 60000 };
+    if (referer) opts.referer = referer;
 
-    // 2. รอ 5 วินาที แล้วกดปิดหน้าต่าง (#sitePopupModal)
-    console.log('2. Waiting 5 seconds before closing popup (#sitePopupModal)...');
-    await new Promise(r => setTimeout(r, 5000));
-
-    const isPopupClosed = async () => {
-        return activePage.waitForFunction(() => {
-            const modal = document.querySelector('#sitePopupModal');
-            if (!modal) return true;
-            const rect = modal.getBoundingClientRect();
-            const style = window.getComputedStyle(modal);
-            return (
-                style.display === 'none' ||
-                style.visibility === 'hidden' ||
-                parseFloat(style.opacity || '1') === 0 ||
-                rect.width === 0 ||
-                rect.height === 0
-            );
-        }, { timeout: 2500 }).then(() => true).catch(() => false);
-    };
-
-    const closeFound = await findElementDeep(activePage, {
-        cssSelectors: [
-            '#sitePopupModal div.popup-card-panel > button',
-            'div.popup-card-panel > button'
-        ],
-        xpath: '//*[@id="sitePopupModal"]/div[2]/button'
-    }, 10000);
-
-    if (closeFound) {
-        const closeEl = closeFound.element;
-        try {
-            try {
-                await closeEl.click();
-                console.log('   Clicked popup close button (#sitePopupModal div.popup-card-panel > button)');
-            } catch (e) {
-                console.log(`   Mouse click failed (${e.message}), trying DOM click...`);
-                await closeEl.evaluate(node => node.click());
-            }
-
-            let closed = await isPopupClosed();
-            if (!closed) {
-                console.log('   #sitePopupModal still visible — retrying close with DOM click...');
-                await closeEl.evaluate(node => node.click()).catch(() => {});
-                closed = await isPopupClosed();
-            }
-            console.log(closed ? '   ✅ #sitePopupModal closed.' : '   ⚠️ #sitePopupModal may still be visible.');
-        } finally {
-            await closeEl.dispose().catch(() => {});
+    const response = await targetPage.goto(url, opts);
+    if (response) {
+        const chain = response.request().redirectChain();
+        if (chain.length > 0) {
+            const chainStr = chain.map(r => {
+                const resp = r.response();
+                return `${resp ? resp.status() : '?'} ${r.url()}`;
+            }).join(' -> ');
+            console.log(`   [REDIRECT CHAIN] ${chainStr} -> ${response.status()} ${response.url()}`);
+        } else {
+            console.log(`   [HTTP] status=${response.status()} url=${response.url()} location=${response.headers()['location'] || 'none'}`);
         }
     } else {
-        console.warn('   ⚠️ Popup close button not found (continuing to step 3).');
+        console.log(`   [HTTP] No document response returned. Current url=${targetPage.url()}`);
     }
 
-    // 3. รอ 5 วินาที แล้วกดปุ่ม #portalLoginDestination (มี Fallback ข้อความและ Debug Log)
-    console.log('3. Waiting 5 seconds before clicking #portalLoginDestination...');
-    await new Promise(r => setTimeout(r, 5000));
+    await new Promise(r => setTimeout(r, 3000));
+    const after = await withTimeout(targetPage.evaluate(() => ({
+        title: document.title || '',
+        hasLwm: !!document.querySelector('#lwm'),
+        hasLoginAccount: !!document.querySelector('#loginAccount'),
+        bodySnippet: (document.body ? document.body.innerText : '').replace(/\s+/g, ' ').trim().slice(0, 180)
+    })), 5000, 'inspect after goto').catch(e => ({
+        title: 'inspect_error',
+        hasLwm: false,
+        hasLoginAccount: false,
+        bodySnippet: e.message
+    }));
 
-    let usedTextFallback = false;
-    let loginFound = await findElementDeep(activePage, {
-        cssSelectors: ['#portalLoginDestination'],
-        xpath: '//*[@id="portalLoginDestination"]'
-    }, 10000);
+    console.log(`   [AFTER GOTO] url=${targetPage.url()} title="${after.title}" hasLwm=${after.hasLwm} hasLoginAccount=${after.hasLoginAccount}`);
+    console.log(`   [AFTER GOTO] body="${after.bodySnippet}"`);
+    return targetPage;
+}
 
-    if (!loginFound) {
-        console.warn('   ⚠️ #portalLoginDestination not found or hidden. Running DOM diagnostics...');
-        await logPortalDiagnostics(activePage);
-        await activePage.screenshot({ path: path.resolve(__dirname, 'portal_debug.png'), fullPage: true }).catch(() => {});
-
-        // Fallback ชั้นที่ 1: ค้นหาจากข้อความปุ่ม "LOGIN เข้าสู่ระบบ"
-        loginFound = await findElementDeep(activePage, { textIncludes: 'LOGIN เข้าสู่ระบบ' }, 8000);
-        if (loginFound) {
-            usedTextFallback = true;
-            console.log('   Fallback matched visible element for "LOGIN เข้าสู่ระบบ"');
-        }
-    }
-
-    // Fallback ชั้นที่ 2: ถ้ายังไม่เจอปุ่มทั้งสองแบบ ให้วิ่งตรงเข้า LOGIN_URL
-    if (!loginFound) {
-        console.log(`   ⚠️ Neither button found. Navigating directly to: ${LOGIN_URL}`);
-        await activePage.goto(LOGIN_URL, {
-            waitUntil: 'domcontentloaded',
-            timeout: 60000,
-            referer: PORTAL_URL
-        });
-        return activePage;
-    }
-
-    const loginHandle = loginFound.element;
-    const label = usedTextFallback ? 'LOGIN เข้าสู่ระบบ' : '#portalLoginDestination';
-    const urlBeforeClick = activePage.url();
-    const beforeTargets = new Set(browser.targets());
-
-    const clickedInfo = await loginHandle.evaluate(node => {
-        node.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
-        const rect = node.getBoundingClientRect();
-        const cx = rect.left + rect.width / 2;
-        const cy = rect.top + rect.height / 2;
-        const doc = node.ownerDocument || document;
-        const root = (node.getRootNode && typeof node.getRootNode === 'function') ? node.getRootNode() : doc;
-        const topEl = (root && typeof root.elementFromPoint === 'function')
-            ? root.elementFromPoint(cx, cy)
-            : doc.elementFromPoint(cx, cy);
-        const isCovered = !!(topEl && topEl !== node && !node.contains(topEl));
-        const anchor = node.tagName === 'A' ? node : node.closest('a');
-        const cls = (topEl && typeof topEl.className === 'string') ? topEl.className.split(' ').slice(0, 3).join('.') : '';
-        return {
-            tag: node.tagName,
-            id: node.id || '',
-            href: anchor ? (anchor.getAttribute('href') || '') : '',
-            resolvedHref: anchor ? (anchor.href || '') : '',
-            target: anchor ? (anchor.getAttribute('target') || '') : '',
-            isCovered,
-            coveredBy: isCovered ? `${topEl.tagName}${cls ? '.' + cls : ''}` : ''
-        };
-    });
-    console.log(`   Found ${label}: ${JSON.stringify(clickedInfo)}`);
-
-    const controller = { stopped: false };
-    const navPromise = activePage
-        .waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 25000 })
-        .then(() => ({ status: 'same_tab_nav_done', page: activePage }))
-        .catch(err => ({ status: 'same_tab_nav_timeout', error: err.message, page: activePage }));
-    const pollPromise = waitForLoginTransition(activePage, browser, beforeTargets, urlBeforeClick, 25000, controller);
-
+// 3 ขั้นตอนก่อนเข้าหน้า Login (site.gpslccm.com -> ปิด #sitePopupModal -> รอปุ่ม Login พร้อม -> กดเข้าหน้า Login)
+async function openLoginPageFromPortal(activePage, browser, downloadDir) {
+    const monitor = attachPortalMonitor(activePage);
     try {
-        if (clickedInfo.isCovered) {
-            console.log(`   ⚠️ ${label} is covered by <${clickedInfo.coveredBy}> — using DOM click.`);
-            await loginHandle.evaluate(node => node.click());
+        // 1. เข้าเว็บหลัก
+        console.log(`1. Opening landing page: ${PORTAL_URL}`);
+        await activePage.goto(PORTAL_URL, { waitUntil: 'networkidle2', timeout: 60000 });
+
+        // 2. รอ 5 วินาที แล้วกดปิดหน้าต่าง (#sitePopupModal)
+        console.log('2. Waiting 5 seconds before closing popup (#sitePopupModal)...');
+        await new Promise(r => setTimeout(r, 5000));
+
+        const closeSelectors = [
+            '#sitePopupModal div.popup-card-panel > button',
+            'div.popup-card-panel > button',
+            'xpath/' + '//*[@id="sitePopupModal"]/div[2]/button'
+        ];
+
+        let closeClicked = false;
+        for (const selector of closeSelectors) {
+            try {
+                const el = await activePage.$(selector);
+                if (!el) continue;
+                try {
+                    await el.click();
+                } catch (e) {
+                    await el.evaluate(node => node.click());
+                }
+                console.log(`   Clicked popup close button (${selector})`);
+                closeClicked = true;
+                await el.dispose().catch(() => {});
+                break;
+            } catch (e) {}
+        }
+
+        if (closeClicked) {
+            const closed = await activePage.waitForFunction(() => {
+                const modal = document.querySelector('#sitePopupModal');
+                if (!modal) return true;
+                const st = window.getComputedStyle(modal);
+                const r = modal.getBoundingClientRect();
+                return st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0 || r.width === 0 || r.height === 0;
+            }, { timeout: 3000 }).then(() => true).catch(() => false);
+            console.log(closed ? '   ✅ #sitePopupModal closed.' : '   ⚠️ #sitePopupModal may still be visible.');
         } else {
-            await loginHandle.click();
+            console.warn('   ⚠️ Popup close button not found (continuing to step 3).');
         }
-        console.log(`   Clicked (attempt 1): ${label}`);
-    } catch (e) {
-        if ((activePage.url() || '') === urlBeforeClick) {
-            console.log(`   Mouse click failed (${e.message}), trying DOM click...`);
-            await loginHandle.evaluate(node => node.click()).catch(() => {});
+
+        // 3. รอ 5 วินาที และตรวจรอจนปุ่ม #portalLoginDestination หรือ #btnLoginSubmit พร้อมใช้งาน (สูงสุดอีก 15 วินาที)
+        console.log('3. Waiting 5 seconds before checking LOGIN button...');
+        await new Promise(r => setTimeout(r, 5000));
+
+        let portalState = null;
+        const readyDeadline = Date.now() + 15000;
+        while (Date.now() < readyDeadline) {
+            try {
+                portalState = await getPortalLoginState(activePage);
+                if (portalState.ready) {
+                    console.log('   ✅ Login button/destination looks ready!');
+                    break;
+                }
+            } catch (e) {}
+            await new Promise(r => setTimeout(r, 1000));
         }
-    }
 
-    let transition = await Promise.race([navPromise, pollPromise]);
-    controller.stopped = true;
-    console.log(`   Transition after click 1: ${transition.status} -> ${transition.page.url()}`);
+        await logPortalDiagnostics(activePage);
+        monitor.dump();
+        await activePage.screenshot({ path: PORTAL_DEBUG_PATH, fullPage: true }).catch(() => {});
 
-    if (transition.status === 'same_tab_navigated') {
-        const settled = await navPromise;
-        console.log(`   Navigation settled: ${settled.status} -> ${activePage.url()}`);
-        transition = settled;
-    }
+        // เลือกตัวคลิกตามลำดับ: #portalLoginDestination (ถ้ามองเห็น) -> #btnLoginSubmit (ถ้ามี)
+        let targetSelector = null;
+        if (portalState && portalState.destInfo && portalState.destInfo.visible) {
+            targetSelector = '#portalLoginDestination';
+        } else if (portalState && portalState.btnInfo && portalState.btnInfo.exists && portalState.btnInfo.visible) {
+            targetSelector = '#btnLoginSubmit';
+        }
 
-    const stillOnPortal = (transition.page.url() || '').indexOf('site.gpslccm.com') !== -1;
-    const hasCaptchaAfterClick1 = await transition.page.$('#lwm').catch(() => null);
-    if ((transition.status === 'stuck' || transition.status === 'same_tab_nav_timeout') && stillOnPortal && !hasCaptchaAfterClick1) {
-        if (usedTextFallback) {
-            console.log('   Checking if #portalLoginDestination appeared after clicking "LOGIN เข้าสู่ระบบ"...');
-            const destFound = await findElementDeep(activePage, {
-                cssSelectors: ['#portalLoginDestination'],
-                xpath: '//*[@id="portalLoginDestination"]'
-            }, 5000);
-            if (destFound) {
-                const retryCtrl = { stopped: false };
-                const retryNav = activePage
-                    .waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 20000 })
+        if (targetSelector) {
+            const btnLooksReady = portalState && portalState.ready;
+            const waitMs = btnLooksReady ? 20000 : 8000;
+            const urlBeforeClick = activePage.url();
+            const beforeTargets = new Set(browser.targets());
+
+            console.log(`   Attempting click on ${targetSelector} (ready=${!!btnLooksReady}, wait=${waitMs}ms)...`);
+            const el = await activePage.$(targetSelector);
+            if (el) {
+                const controller = { stopped: false };
+                const navPromise = activePage
+                    .waitForNavigation({ waitUntil: 'domcontentloaded', timeout: waitMs })
                     .then(() => ({ status: 'same_tab_nav_done', page: activePage }))
                     .catch(() => ({ status: 'same_tab_nav_timeout', page: activePage }));
-                const retryPoll = waitForLoginTransition(activePage, browser, beforeTargets, urlBeforeClick, 20000, retryCtrl);
+                const pollPromise = waitForLoginTransition(activePage, browser, beforeTargets, urlBeforeClick, waitMs, controller);
 
-                await destFound.element.evaluate(node => node.click()).catch(() => {});
-                await destFound.element.dispose().catch(() => {});
-                transition = await Promise.race([retryNav, retryPoll]);
-                retryCtrl.stopped = true;
-                console.log(`   Transition after #portalLoginDestination click: ${transition.status} -> ${transition.page.url()}`);
+                try {
+                    await el.click();
+                } catch (e) {
+                    await el.evaluate(node => node.click()).catch(() => {});
+                }
+                await el.dispose().catch(() => {});
+
+                let transition = await Promise.race([navPromise, pollPromise]);
+                controller.stopped = true;
+                console.log(`   Transition after click: ${transition.status} -> ${transition.page.url()}`);
+
+                if (transition.status === 'same_tab_navigated') {
+                    transition = await navPromise;
+                    console.log(`   Navigation settled: ${transition.status} -> ${activePage.url()}`);
+                }
+
+                const resultPage = await findLoginPage(browser) || transition.page;
+                if (resultPage !== activePage) {
+                    await configurePage(resultPage, downloadDir);
+                    const curUrl = resultPage.url() || '';
+                    if (!curUrl || curUrl === 'about:blank') {
+                        await resultPage.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
+                    }
+                }
+
+                const hasLwmNow = await resultPage.$('#lwm').catch(() => null);
+                if (resultPage.url().includes('dvrai.net') || resultPage.url().includes('808gps/login.html') || hasLwmNow) {
+                    return resultPage;
+                }
             }
-        } else {
-            console.log(`   Still on old URL. Retrying ${label} with direct DOM click...`);
-            const retryCtrl = { stopped: false };
-            const retryNav = activePage
-                .waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 15000 })
-                .then(() => ({ status: 'same_tab_nav_done', page: activePage }))
-                .catch(() => ({ status: 'same_tab_nav_timeout', page: activePage }));
-            const retryPoll = waitForLoginTransition(activePage, browser, beforeTargets, urlBeforeClick, 15000, retryCtrl);
-
-            await loginHandle.evaluate(node => node.click()).catch(() => {});
-            transition = await Promise.race([retryNav, retryPoll]);
-            retryCtrl.stopped = true;
-            console.log(`   Transition after click 2: ${transition.status} -> ${transition.page.url()}`);
         }
+
+        // ถ้าคลิกแล้วยังอยู่หน้า Portal: ลองตรวจลิงก์ dvrai.net ที่พบบนหน้า หรือเข้าตรงพร้อมแกะรอย Redirect
+        const fallbackUrl = (portalState && portalState.dvraiLinks && portalState.dvraiLinks.length > 0)
+            ? portalState.dvraiLinks[0].split(' href=')[1]
+            : LOGIN_URL;
+
+        console.log(`   ⚠️ Portal did not transition to login page. Checking direct navigation with redirect log...`);
+        await gotoWithRedirectLog(activePage, fallbackUrl, PORTAL_URL);
+        await activePage.screenshot({ path: LOGIN_DEBUG_PATH, fullPage: true }).catch(() => {});
+        return activePage;
+    } finally {
+        monitor.detach();
     }
-
-    await loginHandle.dispose().catch(() => {});
-
-    let resultPage = await findLoginPage(browser) || transition.page;
-    if (resultPage !== activePage) {
-        await configurePage(resultPage, downloadDir);
-        const curUrl = resultPage.url() || '';
-        if (!curUrl || curUrl === 'about:blank') {
-            await resultPage.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
-        }
-    }
-
-    const onLoginUrl = resultPage.url().includes('dvrai.net') || resultPage.url().includes('808gps/login.html');
-    const hasCaptcha = await resultPage.$('#lwm').catch(() => null);
-    if (!onLoginUrl && !hasCaptcha) {
-        const isValidHref =
-            clickedInfo.href &&
-            !clickedInfo.href.startsWith('#') &&
-            !clickedInfo.href.toLowerCase().startsWith('javascript:') &&
-            clickedInfo.resolvedHref.startsWith('http') &&
-            clickedInfo.resolvedHref.replace(/\/$/, '') !== urlBeforeClick.replace(/\/$/, '');
-
-        const fallbackUrl = isValidHref ? clickedInfo.resolvedHref : LOGIN_URL;
-        console.log(`   ⚠️ Still on old URL (${resultPage.url()}). Navigating directly to: ${fallbackUrl}`);
-        await activePage.goto(fallbackUrl, {
-            waitUntil: 'domcontentloaded',
-            timeout: 60000,
-            referer: PORTAL_URL
-        });
-        resultPage = activePage;
-    }
-
-    return resultPage;
 }
 
 (async () => {
     console.log(`--- Started GPS Report Automation (Night Shift) [${new Date().toLocaleString()}] ---`);
-    
+
     if (!config.gpsUser || !config.gpsPass) {
         console.warn("WARNING: GPS_USER or GPS_PASSWORD is missing.");
     }
 
     const browser = await puppeteer.launch({
         headless: "new",
-        ignoreHTTPSErrors: true, 
+        ignoreHTTPSErrors: true,
         args: [
-            '--no-sandbox', 
+            '--no-sandbox',
             '--disable-setuid-sandbox',
             '--window-size=1920,1080',
             '--disable-popup-blocking',
             '--allow-running-insecure-content',
             '--ignore-certificate-errors',
             '--unsafely-treat-insecure-origin-as-secure=http://cctvwli.com:3001',
-            '--disable-web-security', 
+            '--disable-web-security',
             '--disable-features=IsolateOrigins,site-per-process,SafeBrowsing,DownloadBubble,DownloadBubbleV2',
             '--disable-site-isolation-trials',
             '--disable-client-side-phishing-detection',
@@ -1019,7 +974,7 @@ async function openLoginPageFromPortal(activePage, browser, downloadDir) {
             '--safebrowsing-disable-extension-blacklist',
             '--no-first-run',
             '--no-default-browser-check',
-            '--lang=th-TH' 
+            '--lang=th-TH'
         ]
     });
 
@@ -1027,21 +982,17 @@ async function openLoginPageFromPortal(activePage, browser, downloadDir) {
     await configurePage(page, downloadPath);
 
     try {
-        const context = browser.defaultBrowserContext();
-        await context.overridePermissions('http://cctvwli.com:3001', ['automatic-downloads']);
-    } catch(e) { console.log('   Warning: Permission override failed:', e.message); }
-
-    try {
         let isLoggedIn = false;
         let hasReachedLogin = false;
         let loginPageUrl = '';
+        let portalFailCount = 0;
+        const maxPortalAttempts = 3;
         const maxRetries = 20;
 
         for (let attempt = 1; attempt <= maxRetries; attempt++) {
             try {
                 console.log(`\n>>> Login Attempt ${attempt}/${maxRetries} <<<`);
 
-                // เข้าผ่าน 3 ขั้นตอนใหม่ในครั้งแรก (หรือถ้ายังไปไม่ถึงหน้า Login)
                 if (!hasReachedLogin) {
                     const existingLoginTab = await findLoginPage(browser);
                     if (existingLoginTab) {
@@ -1056,34 +1007,26 @@ async function openLoginPageFromPortal(activePage, browser, downloadDir) {
                     await page.goto(loginPageUrl || LOGIN_URL, { waitUntil: 'networkidle2', timeout: 60000 });
                 }
 
-                // ยืนยันอีกรอบว่าอยู่หน้า Login จริงก่อนรอ #lwm
-                if (!page.url().includes('dvrai.net') && !page.url().includes('808gps/login.html')) {
-                    const hasCaptchaNow = await page.$('#lwm').catch(() => null);
-                    if (!hasCaptchaNow) {
-                        await page.goto(LOGIN_URL, { waitUntil: 'domcontentloaded', timeout: 60000, referer: PORTAL_URL });
-                        loginPageUrl = page.url();
-                    }
-                }
-
                 try {
-                    await page.waitForSelector('#lwm', { timeout: hasReachedLogin ? 15000 : 60000 });
+                    await page.waitForSelector('#lwm', { timeout: hasReachedLogin ? 15000 : 25000 });
                     hasReachedLogin = true;
                 } catch (waitErr) {
                     hasReachedLogin = false;
-                    throw waitErr;
+                    portalFailCount++;
+                    throw new Error(`#lwm not found at ${page.url()} (${waitErr.message})`);
                 }
 
-                await new Promise(r => setTimeout(r, 2000)); 
-                
+                await new Promise(r => setTimeout(r, 2000));
+
                 const captchaElement = await page.$('#lwm');
                 if (!captchaElement) throw new Error('Captcha not found');
                 const captchaImage = await captchaElement.screenshot();
-                
+
                 const worker = await Tesseract.createWorker('eng');
                 await worker.setParameters({ tessedit_char_whitelist: '0123456789' });
                 const { data: { text } } = await worker.recognize(captchaImage);
                 await worker.terminate();
-                
+
                 const captchaCode = text.trim().replace(/\s/g, '');
                 console.log(`   READ CAPTCHA: "${captchaCode}"`);
 
@@ -1104,10 +1047,13 @@ async function openLoginPageFromPortal(activePage, browser, downloadDir) {
                     console.log('   SUCCESS: Login Successful!');
                     isLoggedIn = true;
                     await new Promise(r => setTimeout(r, 10000));
-                    break; 
+                    break;
                 }
             } catch (err) {
                 console.log(`   Retry reason: ${err.message}`);
+                if (!hasReachedLogin && portalFailCount >= maxPortalAttempts) {
+                    throw new Error(`Failed to reach login page after ${maxPortalAttempts} portal attempts. Last error: ${err.message}`);
+                }
             }
         }
 
@@ -1123,12 +1069,12 @@ async function openLoginPageFromPortal(activePage, browser, downloadDir) {
         while (Date.now() - startTime < 60000) {
             const currentPages = await browser.pages();
             if (currentPages.length > initialPageCount) {
-                reportPage = currentPages[currentPages.length - 1]; 
+                reportPage = currentPages[currentPages.length - 1];
                 break;
             }
             try {
-                const jsResult = await page.evaluate(() => {
-                    if (typeof showReportCenter === 'function') { showReportCenter(); return true; } 
+                await page.evaluate(() => {
+                    if (typeof showReportCenter === 'function') { showReportCenter(); return true; }
                     else {
                         const btn = document.querySelector('div[onclick*="showReportCenter"]') || document.querySelector('#main-topPanel > div.header-nav > div:nth-child(7)');
                         if (btn) { btn.click(); return true; }
@@ -1144,7 +1090,7 @@ async function openLoginPageFromPortal(activePage, browser, downloadDir) {
             if (finalPages.length > initialPageCount) reportPage = finalPages[finalPages.length - 1];
             else throw new Error("Failed to open Report Center.");
         }
-        
+
         try { await reportPage.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 30000 }); } catch(e) {}
         try { await reportPage.waitForSelector('xpath//*[@id="root"]', { timeout: 10000 }); } catch (e) {}
         await reportPage.setViewport({ width: 1920, height: 1080 });
@@ -1158,10 +1104,10 @@ async function openLoginPageFromPortal(activePage, browser, downloadDir) {
         // --- STEP 6: Report Filters ---
         console.log('6. Configuring Report Filters...');
         let dmsClicked = false;
-        
+
         const dmsSelectors = [
-            '//*[local-name()="svg" and @data-testid="FaceIcon"]/..', 
-            '//*[@id="root"]/div/div[2]/div[1]/div/button[2]', 
+            '//*[local-name()="svg" and @data-testid="FaceIcon"]/..',
+            '//*[@id="root"]/div/div[2]/div[1]/div/button[2]',
             '//button[contains(., "รายงาน DMS")]'
         ];
 
@@ -1190,10 +1136,10 @@ async function openLoginPageFromPortal(activePage, browser, downloadDir) {
                 if (dmsClicked) console.log('   Clicked DMS via JS Text Search');
             } catch (e) {}
         }
-        
+
         if (!dmsClicked) throw new Error('Could not select DMS Report button.');
 
-        await new Promise(r => setTimeout(r, 2000)); 
+        await new Promise(r => setTimeout(r, 2000));
         await clickByXPath(reportPage, '//div[contains(@class, "css-xn5mga")]//tr[2]//td[2]//div/div', 'Alert Type Dropdown');
         await new Promise(r => setTimeout(r, 1000));
 
@@ -1208,7 +1154,7 @@ async function openLoginPageFromPortal(activePage, browser, downloadDir) {
         await selectOption('แจ้งเตือนการหลับตา');
         await reportPage.keyboard.press('Escape');
 
-        // NEW: Night Shift Logic (18:00 Yesterday - 06:00 Today) + Timezone Asia/Bangkok
+        // Night Shift Logic (18:00 Yesterday - 06:00 Today) + Timezone Asia/Bangkok
         const thaiDateObj = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Bangkok" }));
         const yyyy = thaiDateObj.getFullYear();
         const mm = String(thaiDateObj.getMonth() + 1).padStart(2, '0');
@@ -1224,7 +1170,7 @@ async function openLoginPageFromPortal(activePage, browser, downloadDir) {
 
         const startDateTime = `${yesterdayStr} 18:00:00`;
         const endDateTime = `${todayStr} 06:00:00`;
-        
+
         console.log(`   Setting Time: ${startDateTime} to ${endDateTime}`);
 
         await clickByXPath(reportPage, '//div[contains(@class, "css-xn5mga")]//tr[3]//td[2]//input', 'Start Date');
@@ -1235,11 +1181,11 @@ async function openLoginPageFromPortal(activePage, browser, downloadDir) {
         await reportPage.keyboard.down('Control'); await reportPage.keyboard.press('A'); await reportPage.keyboard.up('Control');
         await reportPage.keyboard.press('Backspace'); await reportPage.keyboard.type(endDateTime); await reportPage.keyboard.press('Enter');
 
-        await new Promise(r => setTimeout(r, 500)); 
-        await reportPage.keyboard.press('Tab'); 
+        await new Promise(r => setTimeout(r, 500));
+        await reportPage.keyboard.press('Tab');
         await new Promise(r => setTimeout(r, 300));
-        await reportPage.keyboard.press('Enter'); 
-        
+        await reportPage.keyboard.press('Enter');
+
         console.log('   Waiting 120s for report generation...');
         await new Promise(r => setTimeout(r, 120000));
 
@@ -1247,10 +1193,10 @@ async function openLoginPageFromPortal(activePage, browser, downloadDir) {
         await reportPage.keyboard.press('Tab');
         await new Promise(r => setTimeout(r, 500));
         await reportPage.keyboard.press('Enter');
-        
+
         console.log('   Waiting 60s for Save Dialog...');
-        await new Promise(r => setTimeout(r, 60000)); 
-        
+        await new Promise(r => setTimeout(r, 60000));
+
         console.log('   Clicking SAVE (Floppy Disk)...');
         const saveXPath = `//*[@id="root"]/div/div[1]/div[2]/div[2]/div/div/div/ul/li/div/div/div/div/button/svg | //*[@data-testid="SaveOutlinedIcon"]`;
         await clickByXPath(reportPage, saveXPath, 'Save Icon', 60000).catch(() => console.log('Try JS Save'));
@@ -1267,28 +1213,25 @@ async function openLoginPageFromPortal(activePage, browser, downloadDir) {
             try { fs.renameSync(downloadedFile, newFilePath); downloadedFile = newFilePath; } catch (e) {}
         }
 
-        // --- NEW STEP: Process Excel & Extract Pivot Data + Raw Data ---
         const processResult = await processExcelFile(downloadedFile);
         downloadedFile = processResult.filePath;
         const pivotData = processResult.pivotData;
         const rawDataToUpload = processResult.rawData;
 
-        // --- NEW STEP: Upload to Google Sheets ---
         if (rawDataToUpload && rawDataToUpload.length > 0) {
             await appendToGoogleSheet(rawDataToUpload);
         } else {
             console.log('   ⚠️ No raw data found to upload to Google Sheets.');
         }
 
-        // --- NEW STEP: Generate PDF ---
         const pdfFilePath = await generatePDFSummary(page, pivotData, todayStr);
 
         // --- STEP 8: Email ---
         console.log(`8. Sending Email...`);
         await sendEmail(
-            `THAI TRACKING DMS REPORT: ${todayStr} (Night Shift)`, 
-            `ถึง ผู้เกี่ยวข้อง\n\nเรื่อง รายงาน THAI TRACKING DMS REPORT รอบ 18:00 ถึง 06:00 น. และ สรุปกราฟ PDF Top 10\n\nPassword 9999\n\nLink Dashboard and Monitoring Checksheet\n\nhttps://script.google.com/macros/s/AKfycbzhTXXdegU_3Sx9gaRtcAJdWsIpudOWq-sUW5rxDGsqt2eX31MR3Ikk6-fhAlaV8Yd0uw/exec\n\nด้วยความนับถือ\nBOT REPORT`, 
-            [downloadedFile, pdfFilePath] 
+            `THAI TRACKING DMS REPORT: ${todayStr} (Night Shift)`,
+            `ถึง ผู้เกี่ยวข้อง\n\nเรื่อง รายงาน THAI TRACKING DMS REPORT รอบ 18:00 ถึง 06:00 น. และ สรุปกราฟ PDF Top 10\n\nPassword 9999\n\nLink Dashboard and Monitoring Checksheet\n\nhttps://script.google.com/macros/s/AKfycbzhTXXdegU_3Sx9gaRtcAJdWsIpudOWq-sUW5rxDGsqt2eX31MR3Ikk6-fhAlaV8Yd0uw/exec\n\nด้วยความนับถือ\nBOT REPORT`,
+            [downloadedFile, pdfFilePath]
         );
 
         // --- STEP 9: Cleanup ---
@@ -1300,10 +1243,11 @@ async function openLoginPageFromPortal(activePage, browser, downloadDir) {
     } catch (error) {
         console.error('!!! PROCESS FAILED !!!', error);
         const pages = await browser.pages();
-        const activePage = pages[pages.length - 1]; 
+        const activePage = pages[pages.length - 1];
         const errorScreenshotPath = path.resolve(__dirname, 'error_debug.png');
-        await activePage.screenshot({ path: errorScreenshotPath, fullPage: true });
-        await sendEmail(`GPS Automation FAILED`, `Error details: ${error.message}`, [errorScreenshotPath]);
+        await activePage.screenshot({ path: errorScreenshotPath, fullPage: true }).catch(() => {});
+        const debugFiles = [errorScreenshotPath, PORTAL_DEBUG_PATH, LOGIN_DEBUG_PATH].filter(p => fs.existsSync(p));
+        await sendEmail(`GPS Automation FAILED`, `Error details: ${error.message}`, debugFiles);
         process.exit(1);
     } finally {
         await browser.close();
